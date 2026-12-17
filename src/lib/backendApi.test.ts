@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { __internal, backendApi, isAbortError, mapBackendJobToUiJob, resolveApiBaseUrl } from './backendApi';
+import { analyzeAtsScore } from './resumeAts';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -36,6 +37,39 @@ describe('backendApi runtime parsers', () => {
       improvements: ['add metrics']
     });
     expect(parsed.score).toBe(80);
+  });
+  it('rejects invalid ATS score ranges instead of displaying them', () => {
+    for (const score of [-1, 101, Infinity, NaN]) {
+      expect(() => __internal.parseAtsScore({ score, matchedKeywords: [], missingKeywords: [], strengths: [], improvements: [] })).toThrow();
+    }
+  });
+  it('preserves general readiness mode and its checklist', () => {
+    const parsed = __internal.parseAtsScore({ mode: 'resume-check', score: 50, checks: [{ id: 'skills', label: 'Skills present', passed: true }, { id: 'education', label: 'Education present', passed: false }], matchedKeywords: [], missingKeywords: [], strengths: [], improvements: [] });
+    expect(parsed.mode).toBe('resume-check');
+    expect(parsed.checks?.[1].passed).toBe(false);
+  });
+  it('rejects readiness results without valid checklist data', () => {
+    for (const checks of [undefined, [], [{ id: 'skills', label: 'Skills', passed: 'yes' }]]) {
+      expect(() => __internal.parseAtsScore({ mode: 'resume-check', score: 50, checks, matchedKeywords: [], missingKeywords: [], strengths: [], improvements: [] })).toThrow();
+    }
+  });
+  it('preserves independent overall score, keyword coverage, category grades and line feedback', () => {
+    const result = analyzeAtsScore('Name: Candidate\nEmail: candidate@example.com\nPhone: 9876543210\nSummary\nSQL engineer\nExperience\nEngineer - Acme\n2022 - Present\n- Responsible for managing SQL reports for 12 teams.\nSkills\nSQL, Python, React\nEducation\nB.Tech - NIT - 2020', 'SQL');
+    const parsed = __internal.parseAtsScore(result);
+    expect(parsed).toEqual(result);
+    expect(parsed.keywordMatchScore).toBe(100);
+    expect(parsed.score).toBeLessThan(100);
+    expect(parsed.checks?.some((check) => check.affectedLines?.length)).toBe(true);
+  });
+  it('rejects malformed category and keyword scores instead of showing a misleading grade', () => {
+    const result = analyzeAtsScore('Summary\nSQL engineer\nSkills\nSQL', 'SQL');
+    for (const response of [
+      { ...result, keywordMatchScore: Infinity },
+      { ...result, breakdown: result.breakdown.map((item, index) => index === 0 ? { ...item, score: 101 } : item) },
+      { ...result, breakdown: result.breakdown.map((item) => ({ ...item, weight: 100 })) },
+      { ...result, score: 100 },
+      { ...result, checks: result.checks.map((check) => ({ ...check, affectedLines: [null] })) },
+    ]) expect(() => __internal.parseAtsScore(response)).toThrow();
   });
 });
 

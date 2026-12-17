@@ -227,7 +227,7 @@ test('builder can remove added experience entries', async ({ page }) => {
   await expect(page.getByTestId('builder-template-preview')).not.toContainText('Temporary Role');
 });
 
-test('ATS fixes add clean skill keywords from job description', async ({ page }) => {
+test('ATS keyword review adds only selected clean skills from the job description', async ({ page }) => {
   await page.goto('/builder');
 
   await page.getByPlaceholder('Paste a target job description here...').fill(
@@ -235,9 +235,10 @@ test('ATS fixes add clean skill keywords from job description', async ({ page })
   );
 
   await page.getByRole('button', { name: 'Run ATS check' }).click();
-  await expect(page.getByRole('button', { name: 'Apply all ATS fixes' })).toBeVisible();
-  await page.getByRole('button', { name: 'Apply all ATS fixes' }).click();
-  await expect(page.getByText(/Applied all ATS fixes/)).toBeVisible();
+  await page.getByRole('button', { name: 'Review missing keywords', exact: true }).click();
+  await page.getByRole('checkbox', { name: 'Roadmap Ownership', exact: true }).check();
+  await page.getByRole('checkbox', { name: 'Experimentation', exact: true }).check();
+  await page.getByRole('button', { name: 'Add selected skills', exact: true }).click();
 
   const skillsInput = page.locator('#builder-section-skills').getByPlaceholder('Comma-separated skills');
   await expect(skillsInput).toHaveValue(/Roadmap Ownership/);

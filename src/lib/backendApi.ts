@@ -356,7 +356,13 @@ export type JobFilters = {
 };
 
 export type AtsScoreResponse = {
+  analysisVersion?: 'content-v2' | 'grammar-v1';
+  grammar?: import('../../backend/src/modules/ai/proofreading').GrammarReview;
+  mode?: 'job-match' | 'resume-check';
   score: number;
+  keywordMatchScore?: number | null;
+  checks?: Array<{ id: string; label: string; passed: boolean; category?: 'impact' | 'brevity' | 'style' | 'structure'; score?: number; detail?: string; affectedLines?: string[] }>;
+  breakdown?: Array<{ category: 'impact' | 'brevity' | 'style' | 'structure'; label: string; score: number; weight: number }>;
   matchedKeywords: string[];
   missingKeywords: string[];
   strengths: string[];
@@ -456,8 +462,68 @@ function parseAuthResponse(value: unknown): { accessToken: string; user: AuthUse
 
 function parseAtsScore(value: unknown): AtsScoreResponse {
   const obj = ensureObject(value, "ATS score");
+  const percent = (value: unknown, field: string) => {
+    const number = ensureNumber(value, field);
+    if (!Number.isFinite(number) || number < 0 || number > 100) throw new Error(`Invalid ATS ${field}: expected a number from 0 to 100.`);
+    return number;
+  };
+  const category = (value: unknown): NonNullable<AtsScoreResponse['breakdown']>[number]['category'] => {
+    if (value !== 'impact' && value !== 'brevity' && value !== 'style' && value !== 'structure') throw new Error('Invalid ATS category.');
+    return value;
+  };
+  const score = percent(obj.score, 'score');
+  if (obj.analysisVersion !== undefined && obj.analysisVersion !== 'content-v2' && obj.analysisVersion !== 'grammar-v1') throw new Error('Unsupported ATS analysis version.');
+  const graded = obj.analysisVersion === 'content-v2' || obj.analysisVersion === 'grammar-v1';
+  if (obj.mode !== undefined && obj.mode !== 'job-match' && obj.mode !== 'resume-check') throw new Error("Invalid ATS analysis mode.");
+  const checks = obj.checks === undefined ? undefined : (() => {
+    if (!Array.isArray(obj.checks)) throw new Error("Invalid ATS checks.");
+    return obj.checks.map((value) => {
+      const check = ensureObject(value, "ATS check");
+      if (typeof check.passed !== 'boolean') throw new Error("Invalid ATS check result.");
+      return {
+        id: ensureString(check.id, "check id"), label: ensureString(check.label, "check label"), passed: check.passed,
+        ...(graded ? { category: category(check.category), score: percent(check.score, 'check score'), detail: ensureString(check.detail, 'check detail'), affectedLines: ensureStringArray(check.affectedLines, 'affected lines') } : {}),
+      };
+    });
+  })();
+  if (obj.mode === 'resume-check' && !checks?.length) throw new Error("Invalid ATS readiness checklist.");
+  const breakdown = !graded ? undefined : (() => {
+    if (!Array.isArray(obj.breakdown) || obj.breakdown.length !== 4 || !checks?.length) throw new Error('Invalid ATS score breakdown.');
+    const result = obj.breakdown.map((value) => {
+      const item = ensureObject(value, 'ATS category');
+      return { category: category(item.category), label: ensureString(item.label, 'category label'), score: percent(item.score, 'category score'), weight: percent(item.weight, 'category weight') };
+    });
+    if (new Set(result.map((item) => item.category)).size !== 4 || result.reduce((sum, item) => sum + item.weight, 0) !== 100) throw new Error('Invalid ATS category weights.');
+    if (Math.floor(result.reduce((sum, item) => sum + item.score * item.weight / 100, 0)) !== score) throw new Error('Inconsistent ATS overall score.');
+    return result;
+  })();
+  const keywordMatchScore = graded ? obj.keywordMatchScore === null ? null : percent(obj.keywordMatchScore, 'keyword match') : undefined;
+  const grammar: AtsScoreResponse['grammar'] = obj.analysisVersion !== 'grammar-v1' ? undefined : (() => {
+    const review = ensureObject(obj.grammar, 'grammar review');
+    if (review.engine !== 'Harper 3.2.0' || (review.status !== 'checked' && review.status !== 'unsupported') || !Number.isInteger(review.checkedLines) || (review.checkedLines as number) < 0 || !Array.isArray(review.issues) || !Array.isArray(review.corrections)) throw new Error('Invalid grammar review.');
+    return {
+      engine: 'Harper 3.2.0', status: review.status, checkedLines: review.checkedLines as number,
+      issues: review.issues.map((value) => {
+        const issue = ensureObject(value, 'grammar issue');
+        const line = ensureString(issue.line, 'grammar line');
+        const start = ensureNumber(issue.start, 'grammar start');
+        const end = ensureNumber(issue.end, 'grammar end');
+        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > line.length || (issue.replacement !== null && typeof issue.replacement !== 'string')) throw new Error('Invalid grammar correction range.');
+        const original = ensureString(issue.original, 'original text');
+        if (line.slice(start, end) !== original) throw new Error('Grammar correction does not match its source.');
+        return { section: ensureString(issue.section, 'grammar section'), line, original, replacement: issue.replacement as string | null, message: ensureString(issue.message, 'grammar message'), kind: ensureString(issue.kind, 'grammar kind'), start, end };
+      }),
+      corrections: review.corrections.map((value) => {
+        const edit = ensureObject(value, 'grammar correction');
+        return { original: ensureString(edit.original, 'original line'), corrected: ensureString(edit.corrected, 'corrected line') };
+      }),
+    };
+  })();
   return {
-    score: ensureNumber(obj.score, "score"),
+    ...(graded ? { analysisVersion: obj.analysisVersion as AtsScoreResponse['analysisVersion'], keywordMatchScore, breakdown, ...(grammar ? { grammar } : {}) } : {}),
+    ...(obj.mode !== undefined ? { mode: obj.mode as AtsScoreResponse['mode'] } : {}),
+    ...(checks !== undefined ? { checks } : {}),
+    score,
     matchedKeywords: ensureStringArray(obj.matchedKeywords, "matchedKeywords"),
     missingKeywords: ensureStringArray(obj.missingKeywords, "missingKeywords"),
     strengths: ensureStringArray(obj.strengths, "strengths"),
@@ -602,7 +668,7 @@ export const backendApi = {
   getAdminSignIns: (token: string) =>
     request<{ items: AdminSignInActivityItem[] }>(`/api/admin/signins`, { token }),
 
-  getAtsScore: (body: { resumeText: string; jobDescription: string }, token: string) =>
+  getAtsScore: (body: { resumeText: string; jobDescription?: string }, token: string) =>
     request<unknown>("/api/ai/ats-score", { method: "POST", body, token }).then(parseAtsScore),
 
   improveResume: (body: {

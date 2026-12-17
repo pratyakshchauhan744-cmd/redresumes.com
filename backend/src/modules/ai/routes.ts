@@ -3,15 +3,16 @@ import { z } from "zod";
 import { createRequire } from "module";
 const require = createRequire(import.meta.url);
 const pdfParse = require("pdf-parse");
-import { analyzeAtsScore, improveResumeWithGemini, translateResumeWithGemini, parseResumeWithGemini } from "./service.js";
+import { improveResumeWithGemini, translateResumeWithGemini, parseResumeWithGemini } from "./service.js";
 import { requireAuth } from "../../middleware/auth.js";
+import { checkAtsResume } from './atsLanguage.js';
 
 const router = Router();
 router.use(requireAuth);
 
 const atsSchema = z.object({
-  resumeText: z.string().min(30),
-  jobDescription: z.string().min(30)
+  resumeText: z.string().trim().min(30),
+  jobDescription: z.string().trim().optional().default("")
 });
 
 const improveSchema = z.object({
@@ -47,7 +48,7 @@ const translateResumeSchema = z.object({
 router.post("/ats-score", async (req, res, next) => {
   try {
     const body = atsSchema.parse(req.body);
-    const analysis = analyzeAtsScore(body.resumeText, body.jobDescription);
+    const analysis = await checkAtsResume(body.resumeText, body.jobDescription);
     res.json(analysis);
   } catch (error) {
     next(error);

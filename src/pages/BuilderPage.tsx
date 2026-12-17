@@ -6,6 +6,7 @@ import { Section } from '../components/Section';
 import { PrimaryButton, SecondaryButton } from '../components/Buttons';
 import { TemplatePreviewScaler } from '../components/TemplatePreviewScaler';
 import { TemplateVisualPreview } from '../components/TemplateVisualPreview';
+import { checkAtsResume, buildAtsResumeText, buildFallbackResumeImprovements, sanitizeResumeImprovements, planCheckedAtsRewrite, fixResumeGrammar, cleanAtsBullet, type AtsResume } from '../lib/resumeAts';
 import { backendApi, type AtsScoreResponse, type AuthUser, type ImproveResumeResponse } from '../lib/backendApi';
 import { RESUME_DRAFT_STORAGE_KEY, RESUME_HISTORY_STORAGE_KEY, buildUserScopedStorageKey, getStoredAccessToken, migrateGuestResumeToUser } from '../lib/auth';
 import { templates, templatePreviewThemeById } from '../data/templates';
@@ -19,7 +20,7 @@ import { useLocation, Link } from 'react-router-dom';
 
 const MAX_RESUME_HISTORY_ITEMS = 50;
 const LOCAL_PUBLIC_RESUMES_STORAGE_KEY = 'redresumes_local_public_resumes';
-const DEFAULT_JOB_DESCRIPTION = 'Looking for a Senior Product Manager with experience in product analytics, SQL, roadmap ownership, stakeholder management, and experimentation.';
+const DEFAULT_JOB_DESCRIPTION = '';
 const cleanListLine = (line: string) => line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim();
 const sanitizePhoneNumber = (value: string): string => value.replace(/\D/g, '').slice(0, 10);
 const sanitizeImportantDate = (value: string, fallback = ''): string => {
@@ -66,134 +67,6 @@ const getEffectiveListStyle = (text: string, globalStyle: string): 'bullet' | 'n
   }
 
   return 'bullet';
-};
-
-const ATS_STOP_WORDS = new Set([
-  'a',
-  'an',
-  'and',
-  'are',
-  'as',
-  'at',
-  'be',
-  'by',
-  'can',
-  'for',
-  'from',
-  'has',
-  'have',
-  'in',
-  'is',
-  'it',
-  'of',
-  'on',
-  'or',
-  'our',
-  'senior',
-  'should',
-  'that',
-  'the',
-  'their',
-  'this',
-  'to',
-  'with',
-  'you',
-  'your',
-  'looking',
-  'look',
-  'experience',
-  'experienced',
-  'role',
-  'job',
-  'work',
-  'candidate',
-  'manager',
-]);
-
-const ATS_ALLOWED_SINGLE_KEYWORDS = new Set([
-  'sql',
-  'python',
-  'java',
-  'react',
-  'node.js',
-  'node',
-  'aws',
-  'azure',
-  'gcp',
-  'figma',
-  'jira',
-  'crm',
-  'erp',
-  'saas',
-  'kpi',
-  'apis',
-  'api',
-  'experimentation',
-  'analytics',
-]);
-
-const normalizeAtsKeyword = (value: string): string =>
-  value
-    .toLowerCase()
-    .replace(/[^\w+#.\s-]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-const toSkillLabel = (keyword: string): string =>
-  keyword
-    .split(/\s+/)
-    .map((part) => {
-      const lower = part.toLowerCase();
-      if (['sql', 'api', 'apis', 'aws', 'gcp', 'crm', 'erp', 'saas', 'kpi'].includes(lower)) {
-        return lower.toUpperCase();
-      }
-      if (lower === 'node.js') return 'Node.js';
-      return lower.charAt(0).toUpperCase() + lower.slice(1);
-    })
-    .join(' ');
-
-const cleanAtsKeywordWord = (word: string): string =>
-  word.replace(/^[^a-z0-9+#]+|[^a-z0-9+#]+$/gi, '');
-
-const extractAtsKeywords = (text: string, maxKeywords = 14): string[] => {
-  const seen = new Set<string>();
-  const addKeyword = (rawValue: string, results: string[]) => {
-    const cleaned = normalizeAtsKeyword(rawValue)
-      .replace(/^.*\b(?:experience|experienced|expertise|knowledge|skills?)\s+(?:in|with|of)\s+/i, '')
-      .replace(/^(?:looking|seeking|hiring|need|needs|required|requires)\s+(?:for\s+)?/i, '')
-      .replace(/^(?:a|an|the)\s+/i, '')
-      .trim();
-    const words = cleaned.split(/\s+/).map(cleanAtsKeywordWord).filter(Boolean);
-    const meaningfulWords = words.filter((word) => !ATS_STOP_WORDS.has(word));
-
-    if (meaningfulWords.length === 0 || meaningfulWords.length > 4) return;
-    if (meaningfulWords.length === 1) {
-      const [single] = meaningfulWords;
-      if (!ATS_ALLOWED_SINGLE_KEYWORDS.has(single) && !/^[a-z+#.]*\d[a-z0-9+#.]*$/.test(single)) return;
-    }
-
-    const normalized = meaningfulWords.join(' ');
-    if (seen.has(normalized)) return;
-    seen.add(normalized);
-    results.push(toSkillLabel(normalized));
-  };
-
-  const results: string[] = [];
-  text
-    .split(/[,;•\n]+|(?:\s+and\s+)/i)
-    .forEach((chunk) => addKeyword(chunk, results));
-
-  if (results.length < maxKeywords) {
-    const tokens = normalizeAtsKeyword(text)
-      .split(/\s+/)
-      .filter((token) => token && !ATS_STOP_WORDS.has(token));
-    for (const token of tokens) {
-      addKeyword(token, results);
-      if (results.length >= maxKeywords) break;
-    }
-  }
-
-  return results.slice(0, maxKeywords);
 };
 
 export const ResumeBuilderPage = ({
@@ -334,6 +207,11 @@ export const ResumeBuilderPage = ({
   const [atsApplyLoading, setAtsApplyLoading] = useState(false);
   const [atsApplyMessage, setAtsApplyMessage] = useState<string | null>(null);
   const [atsFixesApplied, setAtsFixesApplied] = useState(false);
+  const [atsResultInput, setAtsResultInput] = useState('');
+  const [showAtsKeywords, setShowAtsKeywords] = useState(false);
+  const [selectedAtsKeywords, setSelectedAtsKeywords] = useState<string[]>([]);
+  const atsCurrentInputRef = useRef('');
+  const aiSuggestionSourceRef = useRef<{ summary: string; experience: string; jobDescription: string } | null>(null);
   const [aiImproveResult, setAiImproveResult] = useState<ImproveResumeResponse | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
@@ -2201,384 +2079,239 @@ export const ResumeBuilderPage = ({
     }
   };
 
-  const buildResumeTextForAi = (): string => {
-    const experienceText = experiences
-      .map((item) => `${item.title}\n${item.dates}\n${item.bullets}`)
-      .join('\n\n');
-    const customColumnsText = parsedCustomColumns
-      .map((item) => `${item.title}\n${item.lines.join('\n')}`)
-      .join('\n\n');
-
-    return [
-      `Name: ${fullName}`,
-      `Title: ${jobTitle}`,
-      `Email: ${email}`,
-      `Phone: ${phone}`,
-      `Location: ${location}`,
-      `Profile: ${profileLink}`,
-      '',
-      'Summary',
-      summary,
-      '',
-      'Experience',
-      experienceText,
-      '',
-      'Skills',
-      parsedSkills.join(', '),
-      '',
-      'Education',
-      educationItems
-        .filter((item) => item.degree.trim() || item.school.trim() || item.year.trim())
-        .map((item) => `${item.degree} - ${item.school} (${item.year})`)
-        .join('\n'),
-      '',
-      'Projects',
-      parsedProjects.join('\n'),
-      '',
-      'Certifications',
-      parsedCertifications.join(', '),
-      '',
-      'Languages',
-      parsedLanguages.join(', '),
-      '',
-      'Achievements',
-      parsedAchievements.join('\n'),
-      '',
-      'Volunteer',
-      parsedVolunteer.join('\n'),
-      '',
-      customColumnsText,
-    ]
-      .filter(Boolean)
-      .join('\n');
+  const atsResume: AtsResume = {
+    fullName, jobTitle, email, phone, location, profileLink, summary, experiences, skills: parsedSkills,
+    education: educationItems.filter((item) => item.degree.trim() || item.school.trim() || item.year.trim())
+      .map((item) => [item.degree, item.school, item.year].filter(Boolean).join(' - ')).join('\n'),
+    projects: parsedProjects, certifications: parsedCertifications, languages: parsedLanguages,
+    achievements: parsedAchievements, volunteer: parsedVolunteer, customSections: parsedCustomColumns,
   };
+  const buildResumeTextForAi = (): string => buildAtsResumeText(atsResume);
+  const atsInputKey = JSON.stringify([buildResumeTextForAi(), jobDescriptionInput]);
+  atsCurrentInputRef.current = atsInputKey;
+  const atsResultStale = Boolean(atsResult && atsResultInput !== atsInputKey);
+  const atsBusy = atsLoading || atsApplyLoading || aiLoading;
+  const displayedAtsResult = atsResultStale ? null : atsResult;
+  const isGeneralAtsCheck = displayedAtsResult?.mode === 'resume-check' || !jobDescriptionInput.trim();
 
-  const buildLocalAtsScore = (resumeText: string, jobDescription: string): AtsScoreResponse => {
-    const resumeSearchText = normalizeAtsKeyword(resumeText);
-    const rankedKeywords = extractAtsKeywords(jobDescription, 12);
-    const matchedKeywords = rankedKeywords.filter((keyword) => {
-      const normalizedKeyword = normalizeAtsKeyword(keyword);
-      const words = normalizedKeyword.split(/\s+/).filter(Boolean);
-      return resumeSearchText.includes(normalizedKeyword) || words.every((word) => resumeSearchText.includes(word));
-    });
-    const missingKeywords = rankedKeywords.filter((keyword) => !matchedKeywords.includes(keyword));
-    const total = Math.max(rankedKeywords.length, 1);
-    const score = Math.max(48, Math.min(98, Math.round((matchedKeywords.length / total) * 100)));
-
-    const strengths = [
-      matchedKeywords.length ? `Aligned with ${matchedKeywords.length} core job keywords.` : 'Resume content is structured for quick scanning.',
-      summary.trim() ? 'Professional summary is present.' : 'Add a summary to improve first-pass screening.',
-      experiences.some((item) => /\d/.test(item.bullets)) ? 'Experience bullets include measurable impact.' : 'Add metrics to achievements for stronger ATS relevance.',
-    ];
-
-    const improvements = [
-      missingKeywords.length ? `Add missing keywords like ${missingKeywords.slice(0, 3).join(', ')}.` : 'Keyword coverage looks strong for this role.',
-      experiences[0]?.bullets ? 'Use stronger action verbs in the first experience section.' : 'Add at least one detailed experience section.',
-      parsedSkills.length < 6 ? 'Expand the skills section with role-specific tools and competencies.' : 'Keep skills tailored to the target job description.',
-    ];
-
-    return {
-      score,
-      matchedKeywords,
-      missingKeywords,
-      strengths,
-      improvements,
-    };
-  };
-
-  const buildLocalImproveResume = (focus: 'summary' | 'bullets' | 'full'): ImproveResumeResponse => {
-    const localAts = buildLocalAtsScore(buildResumeTextForAi(), jobDescriptionInput);
-    const topKeywords = localAts.missingKeywords.slice(0, 4);
-    const summaryLead = jobTitle || 'professional';
-    const improvedSummary = `Results-driven ${summaryLead} with experience in ${[...parsedSkills.slice(0, 3), ...topKeywords]
-      .filter(Boolean)
-      .slice(0, 5)
-      .join(', ')}, delivering measurable outcomes through cross-functional execution and customer-focused problem solving.`;
-
-    const sourceBullets = experiences[0]?.bullets
-      .split('\n')
-      .map((line) => line.replace(/^\s*-\s*/, '').trim())
-      .filter(Boolean) ?? [];
-
-    const improvedBullets = (sourceBullets.length ? sourceBullets : ['Led cross-functional workstreams to deliver high-impact initiatives on time.'])
-      .slice(0, 4)
-      .map((bullet, index) => {
-        const keyword = topKeywords[index % Math.max(topKeywords.length, 1)];
-        const normalized = bullet.toLowerCase();
-
-        // Idempotency check: if bullet already contains the improvement phrase or suffix, do not append again
-        if (
-          normalized.includes('with clearer ownership') ||
-          normalized.includes('measurable business impact') ||
-          (keyword && normalized.includes(keyword.toLowerCase()))
-        ) {
-          return bullet;
-        }
-
-        const enriched = bullet.replace(/\.$/, '');
-        return keyword
-          ? `${enriched} while strengthening ${keyword} alignment and measurable business impact.`
-          : `${enriched} with clearer ownership, stronger action verbs, and measurable outcomes.`;
-      });
-
-    return {
-      improvedSummary: focus === 'bullets' ? summary : improvedSummary,
-      improvedBullets: focus === 'summary' ? sourceBullets : improvedBullets,
-      keywordSuggestions: [...localAts.matchedKeywords, ...topKeywords].slice(0, 8),
-      atsTips: localAts.improvements,
-    };
-  };
+  useEffect(() => {
+    if (atsResultInput !== atsInputKey) setAtsFixesApplied(false);
+    setShowAtsKeywords(false);
+    setSelectedAtsKeywords([]);
+  }, [atsInputKey]);
 
   const handleRunAtsChecker = async () => {
+    if (atsBusy) return;
     setAtsLoading(true);
     setAtsError(null);
     setAtsApplyMessage(null);
-    setAtsFixesApplied(false);
+    const requestInput = atsInputKey;
     try {
       const token = getStoredAccessToken();
-      if (!token) throw new Error('Sign in required');
-      const result = await backendApi.getAtsScore({
-        resumeText: buildResumeTextForAi(),
-        jobDescription: jobDescriptionInput,
-      }, token);
+      if (!token) throw new Error('Local analysis');
+      const result = await backendApi.getAtsScore({ resumeText: buildResumeTextForAi(), jobDescription: jobDescriptionInput }, token);
+      if (atsCurrentInputRef.current !== requestInput) return;
+      if (result.analysisVersion !== 'grammar-v1' || !result.grammar) throw new Error('Use the current content scoring rules.');
       setAtsResult(result);
-    } catch (error) {
-      setAtsResult(buildLocalAtsScore(buildResumeTextForAi(), jobDescriptionInput));
-      setAtsError(null);
-      setAtsApplyMessage('ATS results generated locally in your browser.');
+      setAtsResultInput(requestInput);
+    } catch {
+      if (atsCurrentInputRef.current !== requestInput) return;
+      try {
+        const result = await checkAtsResume(buildResumeTextForAi(), jobDescriptionInput);
+        if (atsCurrentInputRef.current !== requestInput) return;
+        setAtsResult(result);
+        setAtsResultInput(requestInput);
+        setAtsApplyMessage('Content and grammar analysis generated locally using the same scoring rules.');
+      } catch {
+        setAtsResult(null);
+        setAtsError('The grammar checker could not load. Please retry; no complete score is available until proofreading succeeds.');
+      }
     } finally {
       setAtsLoading(false);
     }
   };
 
-  const handleRunAiImprove = async (focus: 'summary' | 'bullets' | 'full') => {
-    setAiLoading(true);
-    setAiError(null);
-    setAiApplyMessage(null);
+  const requestResumeSuggestions = async (focus: 'summary' | 'bullets' | 'full', source: AtsResume = atsResume) => {
+    const language = await fixResumeGrammar(source, jobDescriptionInput);
+    // Isolate the target employer: never generate a combined list from all jobs.
+    const resumeText = buildAtsResumeText(language.resume, true);
+    let result: ImproveResumeResponse;
     try {
       const token = getStoredAccessToken();
-      if (!token) throw new Error('Sign in required');
-      const result = await backendApi.improveResume({
-        resumeText: buildResumeTextForAi(),
-        jobDescription: jobDescriptionInput,
-        jobTitle,
-        focus,
-      }, token);
-      setAiImproveResult(result);
-    } catch (error) {
-      setAiImproveResult(buildLocalImproveResume(focus));
-      setAiError(null);
-      setAiApplyMessage('AI suggestions generated locally in your browser.');
+      if (!token) throw new Error('Local suggestions');
+      result = await backendApi.improveResume({ resumeText, jobDescription: jobDescriptionInput, jobTitle, focus }, token);
+    } catch {
+      result = buildFallbackResumeImprovements(resumeText, jobDescriptionInput);
+    }
+    const sanitized = sanitizeResumeImprovements(resumeText, result, jobDescriptionInput);
+    const reviewed = await planCheckedAtsRewrite(language.resume, jobDescriptionInput, sanitized, 'full');
+    return {
+      ...sanitized,
+      improvedSummary: reviewed.resume.summary,
+      improvedBullets: reviewed.resume.experiences[0]?.bullets.split('\n').map(cleanAtsBullet).filter(Boolean) ?? [],
+    };
+  };
+
+  const rememberSuggestions = (result: ImproveResumeResponse) => {
+    aiSuggestionSourceRef.current = { summary, experience: JSON.stringify(experiences[0] ?? null), jobDescription: jobDescriptionInput };
+    setAiImproveResult(result);
+  };
+
+  const handleRunAiImprove = async (focus: 'summary' | 'bullets' | 'full') => {
+    if (atsBusy) return;
+    setAiLoading(true);
+    setAiError(null);
+    setAiImproveResult(null);
+    setAiApplyMessage(null);
+    const requestInput = atsInputKey;
+    try {
+      const result = await requestResumeSuggestions(focus);
+      if (atsCurrentInputRef.current !== requestInput) {
+        setAiApplyMessage('Resume changed while suggestions were generated. Generate suggestions again.');
+        return;
+      }
+      rememberSuggestions(result);
+      setAiApplyMessage('Review suggestions against your experience before applying. Local suggestions may retain wording that is already clear.');
+    } catch {
+      setAiError('The grammar review could not complete. Please retry to generate checked suggestions.');
     } finally {
       setAiLoading(false);
     }
   };
 
-  const addMissingAtsKeywordsToSkills = (): number => {
-    if (!atsResult?.missingKeywords?.length) return 0;
-
-    const toAdd = atsResult.missingKeywords
-      .slice(0, 8)
-      .map((item) => toSkillLabel(normalizeAtsKeyword(item)))
-      .filter(Boolean);
-
-    const existing = new Set(parsedSkills.map((item) => item.toLowerCase()));
-    const merged = [...parsedSkills];
-    let addedCount = 0;
-    toAdd.forEach((kw) => {
-      if (!existing.has(kw.toLowerCase())) {
-        merged.push(kw);
-        existing.add(kw.toLowerCase());
-        addedCount += 1;
-      }
-    });
-
-    if (addedCount > 0) {
-      setSkillsInput(merged.join(', '));
-    }
-
-    return addedCount;
-  };
-
   const applyAtsMissingKeywords = () => {
-    if (!atsResult?.missingKeywords?.length) {
+    if (atsBusy || atsResultStale) return;
+    if (!atsResult?.missingKeywords.length) {
       setAtsApplyMessage('No missing keywords to add.');
       return;
     }
+    setShowAtsKeywords(true);
+    setAtsApplyMessage('Select only skills you actually have, then add the selected skills.');
+  };
 
-    const addedCount = addMissingAtsKeywordsToSkills();
-    setAtsApplyMessage(addedCount ? `Added ${addedCount} missing keyword(s) to Skills.` : 'No new keywords to add.');
-    focusSection('skills');
+  const addSelectedAtsKeywords = async () => {
+    if (atsBusy || atsResultStale || !selectedAtsKeywords.length) return;
+    const requestInput = atsInputKey;
+    setAtsApplyLoading(true);
+    try {
+      const existing = new Set(parsedSkills.map((item) => item.toLowerCase()));
+      const additions = selectedAtsKeywords.filter((keyword) => atsResult?.missingKeywords.includes(keyword) && !existing.has(keyword.toLowerCase()));
+      const next = { ...atsResume, skills: [...parsedSkills, ...additions] };
+      const analysis = await checkAtsResume(buildAtsResumeText(next), jobDescriptionInput);
+      if (atsCurrentInputRef.current !== requestInput) return;
+      setSkillsInput(next.skills.join(', '));
+      setAtsResult(analysis);
+      setAtsResultInput(JSON.stringify([buildAtsResumeText(next), jobDescriptionInput]));
+      setAtsApplyMessage('Added ' + additions.length + ' selected skill(s). Resume score and job keyword match recalculated.');
+      focusSection('skills');
+    } catch {
+      setAtsError('The grammar review could not complete. Please retry.');
+    } finally { setAtsApplyLoading(false); }
+  };
+
+  const commitAtsRewrite = async (result: ImproveResumeResponse, focus: 'summary' | 'bullets' | 'full', source: 'ats' | 'ai', requestInput = atsInputKey) => {
+    const planned = await planCheckedAtsRewrite(atsResume, jobDescriptionInput, result, focus);
+    if (atsCurrentInputRef.current !== requestInput) {
+      const message = 'Resume changed while fixes were generated. Run ATS check again.';
+      if (source === 'ats') setAtsApplyMessage(message); else setAiApplyMessage(message);
+      return null;
+    }
+    if (planned.changed) {
+      const next = planned.resume;
+      setSummary(next.summary);
+      setExperiences(next.experiences);
+      setSkillsInput(next.skills.join(', '));
+      setProjectsInput(next.projects.join('\n'));
+      setAchievementsInput(next.achievements.join('\n'));
+      setVolunteerInput(next.volunteer.join('\n'));
+      setCustomColumns((previous) => previous.map((section) => {
+        const corrected = next.customSections.find((item) => item.id === section.id);
+        return corrected ? { ...section, content: corrected.lines.join('\n') } : section;
+      }));
+      const pending = next.customSections.find((section) => section.id === 'custom-draft-preview');
+      if (pending) setNewCustomColumnContent(pending.lines.join('\n'));
+    }
+    setAtsResult(planned.analysis);
+    setAtsResultInput(JSON.stringify([buildAtsResumeText(planned.resume), jobDescriptionInput]));
+    const remaining = planned.analysis.grammar.issues.length;
+    const corrected = Math.max(0, planned.initialIssueCount - remaining);
+    const languageStatus = planned.analysis.grammar.status === 'unsupported'
+      ? 'English grammar review is unavailable for this language.'
+      : !planned.analysis.grammar.checkedLines ? 'No resume prose was available to proofread.'
+        : remaining ? remaining + ' issue(s) still need review below.' : 'No grammar/spelling issues detected by Harper in the checked prose.';
+    const message = (planned.changed ? 'Applied corrections while preserving your details. ' : 'No additional safe wording changes were found. ') +
+      'Updated resume score: ' + planned.analysis.score + '/100. ' + corrected + ' grammar/spelling issue(s) corrected. ' +
+      languageStatus;
+    if (source === 'ats') setAtsApplyMessage(message); else setAiApplyMessage(message);
+    focusSection(focus === 'bullets' ? 'experience' : 'summary');
+    return planned;
   };
 
   const applyAllAtsFixes = async () => {
-    if (!atsResult) {
-      setAtsApplyMessage('Run ATS check first.');
-      return;
-    }
-
-    if (atsFixesApplied) {
-      setAtsApplyMessage('All ATS fixes have already been applied.');
-      return;
-    }
-
+    if (atsBusy || !atsResult || atsResultStale || atsFixesApplied) return;
     setAtsApplyLoading(true);
     setAtsError(null);
     setAtsApplyMessage(null);
+    const requestInput = atsInputKey;
     try {
-      const addedCount = addMissingAtsKeywordsToSkills();
-      const token = getStoredAccessToken();
-      if (!token) throw new Error('Sign in required');
-
-      const result = await backendApi.improveResume({
-        resumeText: buildResumeTextForAi(),
-        jobDescription: jobDescriptionInput,
-        jobTitle,
-        focus: 'full',
-      }, token);
-
-      setAiImproveResult(result);
-      if (result.improvedSummary?.trim()) {
-        setSummary(result.improvedSummary.trim());
+      const language = await fixResumeGrammar(atsResume, jobDescriptionInput);
+      if (atsCurrentInputRef.current !== requestInput) {
+        setAtsApplyMessage('Resume changed while fixes were generated. Run ATS check again.');
+        return;
       }
-
-      if (result.improvedBullets?.length) {
-        setExperiences((prev) => {
-          if (!prev.length) {
-            return [{ title: '', dates: '', bullets: result.improvedBullets.map((line) => `- ${line}`).join('\n') }];
-          }
-          const updated = [...prev];
-          updated[0] = {
-            ...updated[0],
-            bullets: result.improvedBullets.map((line) => `- ${line}`).join('\n'),
-          };
-          return updated;
-        });
+      const result = await requestResumeSuggestions('full', language.resume);
+      if (atsCurrentInputRef.current !== requestInput) {
+        setAtsApplyMessage('Resume changed while fixes were generated. Run ATS check again.');
+        return;
       }
-
-      setAtsFixesApplied(true);
-      setAtsApplyMessage(
-        `Applied all ATS fixes: ${addedCount} keyword(s) added, summary improved, and first experience bullets strengthened.`
-      );
-      focusSection('summary');
-    } catch (error) {
-      const addedCount = addMissingAtsKeywordsToSkills();
-      const result = buildLocalImproveResume('full');
-      setAiImproveResult(result);
-      if (result.improvedSummary?.trim()) {
-        setSummary(result.improvedSummary.trim());
+      rememberSuggestions(result);
+      const planned = await commitAtsRewrite(result, 'full', 'ats', requestInput);
+      if (planned) {
+        setAtsFixesApplied(planned.analysis.grammar.status === 'checked' && planned.analysis.grammar.issues.length === 0);
+        aiSuggestionSourceRef.current = { summary: planned.resume.summary, experience: JSON.stringify(planned.resume.experiences[0] ?? null), jobDescription: jobDescriptionInput };
       }
-      if (result.improvedBullets?.length) {
-        setExperiences((prev) => {
-          if (!prev.length) {
-            return [{ title: '', dates: '', bullets: result.improvedBullets.map((line) => `- ${line}`).join('\n') }];
-          }
-          const updated = [...prev];
-          updated[0] = {
-            ...updated[0],
-            bullets: result.improvedBullets.map((line) => `- ${line}`).join('\n'),
-          };
-          return updated;
-        });
-      }
-      setAtsError(null);
-      setAtsFixesApplied(true);
-      setAtsApplyMessage(
-        addedCount
-          ? `Applied all ATS fixes locally: ${addedCount} keyword(s) added.`
-          : `All ATS fixes are already applied to your resume.`
-      );
-    } finally {
-      setAtsApplyLoading(false);
-    }
+    } catch {
+      setAtsError('The grammar review could not complete. Your resume was kept; please retry.');
+    } finally { setAtsApplyLoading(false); }
   };
 
   const applyAtsStrongerBullets = async () => {
+    if (atsBusy || atsResultStale) return;
     setAtsApplyLoading(true);
     setAtsError(null);
     setAtsApplyMessage(null);
+    const requestInput = atsInputKey;
     try {
-      const token = getStoredAccessToken();
-      if (!token) throw new Error('Sign in required');
-      const result = await backendApi.improveResume({
-        resumeText: buildResumeTextForAi(),
-        jobDescription: jobDescriptionInput,
-        jobTitle,
-        focus: 'bullets',
-      }, token);
-
-      setAiImproveResult(result);
-      if (!result.improvedBullets?.length) {
-        setAtsApplyMessage('No stronger bullets were generated.');
+      const result = await requestResumeSuggestions('bullets');
+      if (atsCurrentInputRef.current !== requestInput) {
+        setAtsApplyMessage('Resume changed while suggestions were generated. Run ATS check again.');
         return;
       }
+      rememberSuggestions(result);
+      await commitAtsRewrite(result, 'bullets', 'ats', requestInput);
+    } catch {
+      setAtsError('The grammar review could not complete. Your resume was kept; please retry.');
+    } finally { setAtsApplyLoading(false); }
+  };
 
-      setExperiences((prev) => {
-        if (!prev.length) {
-          return [{ title: '', dates: '', bullets: result.improvedBullets.map((line) => `- ${line}`).join('\n') }];
-        }
-        const updated = [...prev];
-        updated[0] = {
-          ...updated[0],
-          bullets: result.improvedBullets.map((line) => `- ${line}`).join('\n'),
-        };
-        return updated;
-      });
-
-      setAtsApplyMessage('First experience bullets upgraded with stronger action verbs and outcomes.');
-      focusSection('experience');
-    } catch (error) {
-      const result = buildLocalImproveResume('bullets');
-      setAiImproveResult(result);
-      if (!result.improvedBullets?.length) {
-        setAtsApplyMessage('No stronger bullets were generated.');
-        return;
-      }
-
-      setExperiences((prev) => {
-        if (!prev.length) {
-          return [{ title: '', dates: '', bullets: result.improvedBullets.map((line) => `- ${line}`).join('\n') }];
-        }
-        const updated = [...prev];
-        updated[0] = {
-          ...updated[0],
-          bullets: result.improvedBullets.map((line) => `- ${line}`).join('\n'),
-        };
-        return updated;
-      });
-
-      setAtsError(null);
-      setAtsApplyMessage('Strengthened bullets locally in your browser.');
-    } finally {
-      setAtsApplyLoading(false);
+  const applyAiSuggestion = async (focus: 'summary' | 'bullets') => {
+    if (atsBusy || !aiImproveResult) return;
+    const origin = aiSuggestionSourceRef.current;
+    const currentTarget = focus === 'summary' ? summary : JSON.stringify(experiences[0] ?? null);
+    const sourceTarget = focus === 'summary' ? origin?.summary : origin?.experience;
+    if (!origin || origin.jobDescription !== jobDescriptionInput || currentTarget !== sourceTarget) {
+      setAiApplyMessage('This section changed since these suggestions were generated. Generate suggestions again.');
+      return;
     }
+    setAiLoading(true);
+    try {
+      await commitAtsRewrite(aiImproveResult, focus, 'ai');
+    } catch {
+      setAiError('The grammar review could not complete. Your resume was kept; please retry.');
+    } finally { setAiLoading(false); }
   };
-
-  const applyAiSummary = () => {
-    if (!aiImproveResult?.improvedSummary) return;
-    setSummary(aiImproveResult.improvedSummary);
-    setAiApplyMessage('Applied to Professional Summary section.');
-    focusSection('summary');
-  };
-
-  const applyAiBullets = () => {
-    if (!aiImproveResult?.improvedBullets?.length) return;
-    setExperiences((prev) => {
-      if (!prev.length) {
-        return [{ title: '', dates: '', bullets: aiImproveResult.improvedBullets.map((line) => `- ${line}`).join('\n') }];
-      }
-
-      const updated = [...prev];
-      const first = updated[0];
-      updated[0] = {
-        ...first,
-        bullets: aiImproveResult.improvedBullets.map((line) => `- ${line}`).join('\n'),
-      };
-      return updated;
-    });
-    setAiApplyMessage('Applied to first Experience section.');
-    focusSection('experience');
-  };
+  const applyAiSummary = () => applyAiSuggestion('summary');
+  const applyAiBullets = () => applyAiSuggestion('bullets');
 
   const [parseLoading, setParseLoading] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
@@ -3403,7 +3136,8 @@ export const ResumeBuilderPage = ({
               </div>
 
               <div className="rounded-2xl border border-zinc-100 bg-white p-4 md:p-6">
-                <h3 className="font-semibold text-zinc-900">Job Description Match</h3>
+                <h3 className="font-semibold text-zinc-900">Job Description Match (optional)</h3>
+                <p className="mt-2 text-xs text-zinc-500">Leave blank to check your resume. Add a job description to also check job keyword matching.</p>
                 <textarea
                   value={jobDescriptionInput}
                   onChange={(e) => setJobDescriptionInput(e.target.value)}
@@ -3411,68 +3145,115 @@ export const ResumeBuilderPage = ({
                   placeholder="Paste a target job description here..."
                   aria-label="Target job description"
                 />
-                <div className="mt-2 text-sm text-zinc-500">Match rate: {atsResult?.score ?? '--'}%</div>
+                {!isGeneralAtsCheck && <>
+                <div className="mt-2 text-sm text-zinc-500">Keyword coverage: {displayedAtsResult && (displayedAtsResult.matchedKeywords.length + displayedAtsResult.missingKeywords.length) > 0 ? Math.round(displayedAtsResult.matchedKeywords.length / (displayedAtsResult.matchedKeywords.length + displayedAtsResult.missingKeywords.length) * 100) + '%' : '--'}</div>
                 <div className="mt-3 flex flex-wrap gap-2 text-xs">
-                  {(atsResult?.matchedKeywords.length ? atsResult.matchedKeywords : ['Run ATS check to see matched keywords']).slice(0, 8).map((kw) => (
+                  {(displayedAtsResult?.matchedKeywords.length ? displayedAtsResult.matchedKeywords : ['Run ATS check to see matched keywords']).slice(0, 8).map((kw) => (
                     <span key={kw} className="px-3 py-1 rounded-full bg-zinc-50 border border-zinc-200 text-zinc-500">{kw}</span>
                   ))}
                 </div>
-                {atsResult?.missingKeywords?.length ? (
+                {displayedAtsResult?.missingKeywords?.length ? (
                   <p className="mt-3 text-xs text-zinc-400">
-                    Missing keywords: {atsResult.missingKeywords.slice(0, 8).join(', ')}
+                    Missing keywords: {displayedAtsResult.missingKeywords.slice(0, 8).join(', ')}
                   </p>
                 ) : null}
+                </>}
               </div>
 
               <div className="rounded-2xl border border-zinc-100 bg-white p-4 md:p-6">
                 <div className="flex items-center justify-between">
                   <h3 className="font-semibold text-zinc-900">ATS Checker</h3>
                   <span className="text-xs px-3 py-1 rounded-full bg-zinc-100 text-zinc-500">
-                    Score {atsResult?.score ?? '--'}
+                    Resume score {displayedAtsResult?.score ?? '--'}/100
                   </span>
                 </div>
                 <button
                   onClick={handleRunAtsChecker}
-                  disabled={atsLoading}
+                  disabled={atsBusy}
                   className="mt-4 inline-flex items-center gap-2 rounded-full border border-zinc-300 px-4 py-2 text-xs font-semibold text-zinc-700 hover:border-zinc-900 disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {atsLoading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <ClipboardCheck className="h-4 w-4" />}
                   {atsLoading ? 'Checking ATS...' : 'Run ATS check'}
                 </button>
+                <p className="mt-3 text-xs text-zinc-500">Overall content quality across impact, brevity, style, and structure. A job description is optional.</p>
+                <p className="mt-2 text-xs text-zinc-400">Independent content estimate based on published resume-review criteria. It does not reproduce Resume Worded's private score or verify an exported file's parsing.</p>
+                {displayedAtsResult?.keywordMatchScore != null && (
+                  <p className="mt-3 text-sm font-medium text-zinc-700">Job keyword match {displayedAtsResult.keywordMatchScore}%</p>
+                )}
+                {displayedAtsResult?.breakdown && (
+                  <div className="mt-3 grid grid-cols-2 gap-2" aria-label="Resume score breakdown">
+                    {displayedAtsResult.breakdown.map((category) => (
+                      <div key={category.category} className="rounded-lg border border-zinc-200 px-3 py-2">
+                        <p className="text-xs font-semibold text-zinc-700">{category.label} {category.score}/100</p>
+                        <p className="mt-1 text-xs text-zinc-400">{category.weight}% of overall score</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {displayedAtsResult?.grammar && (
+                  <div className="mt-3 rounded-lg border border-zinc-200 p-3" aria-label="Grammar and spelling review">
+                    <p className="text-xs font-semibold text-zinc-700">Grammar and spelling: {displayedAtsResult.grammar.status === 'unsupported' ? 'English review unavailable for this language' : displayedAtsResult.grammar.issues.length + ' issue(s) detected by Harper'}</p>
+                    <p className="mt-1 text-xs text-zinc-500">Checked locally across resume prose. Safe corrections are included in Apply all ATS fixes; remaining issues require review.</p>
+                    {displayedAtsResult.grammar.issues.map((issue, index) => (
+                      <div key={index} className="mt-2 border-t border-zinc-100 pt-2 text-xs text-zinc-600">
+                        <p className="font-semibold">{issue.original}{issue.replacement !== null ? ' → ' + (issue.replacement || '(remove)') : ' — review required'}</p>
+                        <p className="mt-1">{issue.message}</p>
+                        <p className="mt-1 rounded bg-zinc-50 px-2 py-1">{issue.line}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {atsResultStale && <p className="mt-3 text-xs text-amber-700">Resume or job description changed. Run ATS check again for an updated score.</p>}
                 {atsError && <p className="mt-3 text-xs text-red-600">{atsError}</p>}
-                {atsResult && (
+                {displayedAtsResult && (
                   <ul className="mt-3 text-sm text-zinc-500 space-y-2">
                     <li className="flex items-center gap-2">
                       <Check className="w-4 h-4 text-primary" />
-                      Keywords matched: {atsResult.matchedKeywords.length}/
-                      {atsResult.matchedKeywords.length + atsResult.missingKeywords.length}
+                      {'Resume checks passed: ' + (displayedAtsResult.checks?.filter((check) => check.passed).length ?? 0) + '/' + (displayedAtsResult.checks?.length ?? 0)}
                     </li>
-                    {atsResult.strengths.slice(0, 2).map((item) => (
+                    {displayedAtsResult.strengths.map((item) => (
                       <li key={item} className="flex items-center gap-2">
                         <Check className="w-4 h-4 text-primary" />
                         {item}
                       </li>
                     ))}
-                    {atsResult.improvements.slice(0, 2).map((item) => (
+                    {displayedAtsResult.improvements.map((item) => (
                       <li key={item} className="flex items-center gap-2 text-zinc-400">
                         - {item}
                       </li>
                     ))}
                   </ul>
                 )}
-                {atsResult && (
+                {displayedAtsResult?.checks && (
+                  <details className="mt-4 rounded-lg border border-zinc-200 p-3">
+                    <summary className="cursor-pointer text-xs font-semibold text-zinc-700">View detailed resume checks ({displayedAtsResult.checks.length})</summary>
+                    <div className="mt-3 space-y-3">
+                      {displayedAtsResult.checks.map((check) => (
+                        <div key={check.id} className="border-t border-zinc-100 pt-2">
+                          <p className="text-xs font-semibold text-zinc-700">{check.label}: {check.score}/100</p>
+                          <p className="mt-1 text-xs text-zinc-500">{check.detail}</p>
+                          {check.affectedLines?.map((line, index) => (
+                            <p key={index} className="mt-1 rounded bg-zinc-50 px-2 py-1 text-xs text-zinc-600">{line}</p>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
+                {displayedAtsResult && (
                   <div className="mt-4 flex flex-wrap gap-2">
-                    <button
+                    {!isGeneralAtsCheck && <button
                       type="button"
                       onClick={applyAtsMissingKeywords}
+                      disabled={atsBusy}
                       className="px-3 py-1 rounded-full border border-zinc-200 text-xs font-semibold text-zinc-700"
                     >
-                      Add missing keywords
-                    </button>
+                      Review missing keywords
+                    </button>}
                     <button
                       type="button"
                       onClick={applyAtsStrongerBullets}
-                      disabled={atsApplyLoading}
+                      disabled={atsBusy}
                       className="px-3 py-1 rounded-full border border-zinc-200 text-xs font-semibold text-zinc-700 disabled:opacity-60"
                     >
                       {atsApplyLoading ? 'Improving bullets...' : 'Strengthen bullets'}
@@ -3480,7 +3261,7 @@ export const ResumeBuilderPage = ({
                     <button
                       type="button"
                       onClick={applyAllAtsFixes}
-                      disabled={atsApplyLoading || atsFixesApplied}
+                      disabled={atsBusy || atsFixesApplied}
                       className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors ${atsFixesApplied
                           ? 'border border-emerald-400 bg-emerald-100 text-emerald-800 opacity-90 cursor-default'
                           : 'border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-60'
@@ -3489,9 +3270,23 @@ export const ResumeBuilderPage = ({
                       {atsApplyLoading
                         ? 'Applying all...'
                         : atsFixesApplied
-                          ? 'ATS Fixes Applied ✓'
+                          ? 'Wording reviewed ✓'
                           : 'Apply all ATS fixes'}
                     </button>
+                  </div>
+                )}
+                {showAtsKeywords && displayedAtsResult && (
+                  <div className="mt-3 space-y-2 rounded-lg border border-zinc-200 p-3">
+                    <p className="text-xs text-zinc-600">Select only skills you actually have.</p>
+                    {displayedAtsResult.missingKeywords.map((keyword) => (
+                      <label key={keyword} className="flex items-center gap-2 text-xs text-zinc-700">
+                        <input type="checkbox" checked={selectedAtsKeywords.includes(keyword)} disabled={atsBusy}
+                          onChange={(event) => setSelectedAtsKeywords((previous) => event.target.checked ? [...previous, keyword] : previous.filter((item) => item !== keyword))} />
+                        {keyword}
+                      </label>
+                    ))}
+                    <button type="button" onClick={addSelectedAtsKeywords} disabled={atsBusy || !selectedAtsKeywords.length}
+                      className="rounded-full border border-zinc-200 px-3 py-1 text-xs font-semibold text-zinc-700 disabled:opacity-60">Add selected skills</button>
                   </div>
                 )}
                 {atsApplyMessage && <p className="mt-3 text-xs font-medium text-emerald-700">{atsApplyMessage}</p>}
@@ -3504,7 +3299,7 @@ export const ResumeBuilderPage = ({
                   <button
                     type="button"
                     onClick={() => handleRunAiImprove('summary')}
-                    disabled={aiLoading}
+                    disabled={atsBusy}
                     className="px-3 py-1 rounded-full border border-zinc-200 text-zinc-600 disabled:opacity-60"
                   >
                     Rewrite summary
@@ -3512,7 +3307,7 @@ export const ResumeBuilderPage = ({
                   <button
                     type="button"
                     onClick={() => handleRunAiImprove('bullets')}
-                    disabled={aiLoading}
+                    disabled={atsBusy}
                     className="px-3 py-1 rounded-full border border-zinc-200 text-zinc-600 disabled:opacity-60"
                   >
                     Improve bullets
@@ -3520,7 +3315,7 @@ export const ResumeBuilderPage = ({
                   <button
                     type="button"
                     onClick={() => handleRunAiImprove('full')}
-                    disabled={aiLoading}
+                    disabled={atsBusy}
                     className="px-3 py-1 rounded-full border border-zinc-200 text-zinc-600 disabled:opacity-60"
                   >
                     Full optimization
@@ -3533,18 +3328,18 @@ export const ResumeBuilderPage = ({
                     <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3">
                       <p className="text-xs font-semibold uppercase tracking-[0.1em] text-zinc-500">Suggested Summary</p>
                       <p className="mt-1 text-xs text-zinc-700 whitespace-pre-line">{aiImproveResult.improvedSummary}</p>
-                      <button type="button" onClick={applyAiSummary} className="mt-2 text-xs font-semibold text-primary">
+                      <button type="button" onClick={applyAiSummary} disabled={atsBusy} className="mt-2 text-xs font-semibold text-primary">
                         Apply to summary
                       </button>
                     </div>
                     <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3">
                       <p className="text-xs font-semibold uppercase tracking-[0.1em] text-zinc-500">Suggested Bullets</p>
                       <ul className="mt-1 list-disc pl-4 text-xs text-zinc-700 space-y-1">
-                        {aiImproveResult.improvedBullets.slice(0, 4).map((bullet, index) => (
+                        {aiImproveResult.improvedBullets.map((bullet, index) => (
                           <li key={`${bullet}-${index}`}>{bullet}</li>
                         ))}
                       </ul>
-                      <button type="button" onClick={applyAiBullets} className="mt-2 text-xs font-semibold text-primary">
+                      <button type="button" onClick={applyAiBullets} disabled={atsBusy} className="mt-2 text-xs font-semibold text-primary">
                         Apply to first experience
                       </button>
                     </div>

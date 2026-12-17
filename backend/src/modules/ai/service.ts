@@ -1,5 +1,9 @@
 import { env } from "../../config/env.js";
 
+import { buildFallbackResumeImprovements, sanitizeResumeImprovements, type ResumeImproveResult } from "./ats.js";
+export { analyzeAtsScore } from "./ats.js";
+
+// Retained for interview evaluation; ATS scoring uses the shared content analyzer.
 const STOP_WORDS = new Set([
   "a",
   "an",
@@ -57,80 +61,6 @@ const STOP_WORDS = new Set([
   "manager"
 ]);
 
-const ALLOWED_SINGLE_KEYWORDS = new Set([
-  "sql",
-  "python",
-  "java",
-  "react",
-  "node.js",
-  "node",
-  "aws",
-  "azure",
-  "gcp",
-  "figma",
-  "jira",
-  "crm",
-  "erp",
-  "saas",
-  "kpi",
-  "apis",
-  "api",
-  "experimentation",
-  "analytics"
-]);
-
-const ACTION_VERBS = new Set([
-  "built",
-  "created",
-  "designed",
-  "delivered",
-  "drove",
-  "improved",
-  "implemented",
-  "launched",
-  "led",
-  "managed",
-  "optimized",
-  "reduced",
-  "scaled",
-  "streamlined",
-  "increased"
-]);
-
-type AtsAnalysis = {
-  score: number;
-  matchedKeywords: string[];
-  missingKeywords: string[];
-  strengths: string[];
-  improvements: string[];
-};
-
-type ResumeImproveResult = {
-  improvedSummary: string;
-  improvedBullets: string[];
-  keywordSuggestions: string[];
-  atsTips: string[];
-};
-
-export type ResumeTranslationInput = {
-  targetLanguage: "English" | "Hindi" | "Spanish" | "French";
-  resume: {
-    jobTitle: string;
-    location: string;
-    summary: string;
-    experiences: Array<{ title: string; dates: string; bullets: string[] }>;
-    projects: string[];
-    certifications: string[];
-    languages: string[];
-    achievements: string[];
-    volunteer: string[];
-    skills: string[];
-    hobbies: string[];
-  };
-};
-
-export type ResumeTranslationResult = ResumeTranslationInput["resume"];
-
 function normalizeToken(token: string): string {
   const base = token.toLowerCase().replace(/[^a-z0-9+#.-]/g, "");
   if (base.length <= 3) return base;
@@ -150,223 +80,24 @@ function tokenize(text: string): string[] {
     .filter((word) => word && !STOP_WORDS.has(word));
 }
 
-function extractKeywords(text: string, maxKeywords = 20): string[] {
-  const phraseKeywords = extractKeywordPhrases(text, maxKeywords);
-  if (phraseKeywords.length >= Math.min(maxKeywords, 6)) {
-    return phraseKeywords;
-  }
-
-  const counts = new Map<string, number>();
-  for (const token of tokenize(text)) {
-    counts.set(token, (counts.get(token) ?? 0) + 1);
-  }
-
-  return [...counts.entries()]
-    .sort((a, b) => {
-      if (b[1] !== a[1]) {
-        return b[1] - a[1];
-      }
-      return b[0].length - a[0].length;
-    })
-    .slice(0, maxKeywords)
-    .map(([word]) => word);
-}
-
-function normalizeKeywordPhrase(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^\w+#.\s-]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function toDisplayKeyword(value: string): string {
-  return value
-    .split(/\s+/)
-    .map((part) => {
-      const lower = part.toLowerCase();
-      if (["sql", "api", "apis", "aws", "gcp", "crm", "erp", "saas", "kpi"].includes(lower)) {
-        return lower.toUpperCase();
-      }
-      if (lower === "node.js") return "Node.js";
-      return lower.charAt(0).toUpperCase() + lower.slice(1);
-    })
-    .join(" ");
-}
-
-function cleanKeywordWord(word: string): string {
-  return word.replace(/^[^a-z0-9+#]+|[^a-z0-9+#]+$/gi, "");
-}
-
-function extractKeywordPhrases(text: string, maxKeywords = 20): string[] {
-  const results: string[] = [];
-  const seen = new Set<string>();
-  const addKeyword = (rawValue: string) => {
-    const cleaned = normalizeKeywordPhrase(rawValue)
-      .replace(/^.*\b(?:experience|experienced|expertise|knowledge|skills?)\s+(?:in|with|of)\s+/i, "")
-      .replace(/^(?:looking|seeking|hiring|need|needs|required|requires)\s+(?:for\s+)?/i, "")
-      .replace(/^(?:a|an|the)\s+/i, "")
-      .trim();
-    const meaningfulWords = cleaned
-      .split(/\s+/)
-      .map(cleanKeywordWord)
-      .filter((word) => word && !STOP_WORDS.has(word));
-
-    if (meaningfulWords.length === 0 || meaningfulWords.length > 4) return;
-    if (meaningfulWords.length === 1) {
-      const [single] = meaningfulWords;
-      if (!ALLOWED_SINGLE_KEYWORDS.has(single) && !/^[a-z+#.]*\d[a-z0-9+#.]*$/.test(single)) return;
-    }
-
-    const normalized = meaningfulWords.join(" ");
-    if (seen.has(normalized)) return;
-    seen.add(normalized);
-    results.push(toDisplayKeyword(normalized));
+export type ResumeTranslationInput = {
+  targetLanguage: "English" | "Hindi" | "Spanish" | "French";
+  resume: {
+    jobTitle: string;
+    location: string;
+    summary: string;
+    experiences: Array<{ title: string; dates: string; bullets: string[] }>;
+    projects: string[];
+    certifications: string[];
+    languages: string[];
+    achievements: string[];
+    volunteer: string[];
+    skills: string[];
+    hobbies: string[];
   };
+};
 
-  text.split(/[,;•\n]+|(?:\s+and\s+)/i).forEach(addKeyword);
-
-  if (results.length < maxKeywords) {
-    for (const token of normalizeKeywordPhrase(text).split(/\s+/)) {
-      addKeyword(token);
-      if (results.length >= maxKeywords) break;
-    }
-  }
-
-  return results.slice(0, maxKeywords);
-}
-
-function hasSection(resumeText: string, aliases: string[]): boolean {
-  return aliases.some((alias) => new RegExp(`\\b${alias}\\b`, "i").test(resumeText));
-}
-
-export function analyzeAtsScore(resumeText: string, jobDescription: string): AtsAnalysis {
-  const jdTokens = tokenize(jobDescription);
-  const resumeTokens = tokenize(resumeText);
-  const jdKeywords = extractKeywords(jobDescription, 22);
-
-  const jdFreq = new Map<string, number>();
-  jdTokens.forEach((token) => jdFreq.set(token, (jdFreq.get(token) ?? 0) + 1));
-  const resumeFreq = new Map<string, number>();
-  resumeTokens.forEach((token) => resumeFreq.set(token, (resumeFreq.get(token) ?? 0) + 1));
-
-  const resumeSearchText = normalizeKeywordPhrase(resumeText);
-  const phraseMatchesResume = (keyword: string): boolean => {
-    const normalizedKeyword = normalizeKeywordPhrase(keyword);
-    const words = normalizedKeyword.split(/\s+/).filter(Boolean).map(normalizeToken);
-    return resumeSearchText.includes(normalizedKeyword) || words.every((word) => resumeFreq.has(word));
-  };
-  const jdKeywordSet = new Set(
-    jdKeywords.flatMap((keyword) => normalizeKeywordPhrase(keyword).split(/\s+/).map(normalizeToken))
-  );
-  const matchedKeywords = jdKeywords.filter(phraseMatchesResume);
-  const missingKeywords = jdKeywords.filter((keyword) => !phraseMatchesResume(keyword));
-
-  const weightedKeywords = [...jdFreq.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 26);
-  const totalWeight = weightedKeywords.reduce((sum, [, count]) => sum + Math.min(count, 3), 0) || 1;
-  const matchedWeight = weightedKeywords.reduce((sum, [token, count]) => {
-    return sum + (resumeFreq.has(token) ? Math.min(count, 3) : 0);
-  }, 0);
-  const keywordCoverageScore = matchedWeight / totalWeight;
-
-  const jdBigrams = new Set(
-    jdTokens
-      .slice(0, -1)
-      .map((token, index) => `${token} ${jdTokens[index + 1]}`)
-      .filter((phrase) => phrase.split(" ").every((word) => word.length > 2))
-  );
-  const resumeBigramSet = new Set(resumeTokens.slice(0, -1).map((token, index) => `${token} ${resumeTokens[index + 1]}`));
-  const phraseMatches = [...jdBigrams].filter((phrase) => resumeBigramSet.has(phrase)).length;
-  const phraseScore = jdBigrams.size ? Math.min(phraseMatches / Math.min(jdBigrams.size, 18), 1) : 0.55;
-
-  const sections = [
-    hasSection(resumeText, ["summary", "profile", "objective"]),
-    hasSection(resumeText, ["experience", "work", "employment"]),
-    hasSection(resumeText, ["education", "academic"]),
-    hasSection(resumeText, ["skills", "tooling", "technologies"])
-  ];
-  const sectionCoverage = sections.filter(Boolean).length / sections.length;
-
-  const numbersCount = (resumeText.match(/\b\d+(?:\.\d+)?%?\b/g) ?? []).length;
-  const metricsScore = Math.min(numbersCount / 8, 1);
-
-  const bulletLines = resumeText
-    .split("\n")
-    .map((line) => line.trim().toLowerCase())
-    .filter((line) => line.startsWith("-") || line.startsWith("*") || line.startsWith("•"));
-  const actionVerbLines = bulletLines.filter((line) =>
-    [...ACTION_VERBS].some((verb) => line.includes(` ${verb} `) || line.startsWith(`- ${verb}`) || line.startsWith(`* ${verb}`))
-  ).length;
-  const actionVerbScore = bulletLines.length ? Math.min(actionVerbLines / bulletLines.length, 1) : 0.35;
-
-  const wordCount = resumeText.trim().split(/\s+/).filter(Boolean).length;
-  const lengthScore = wordCount >= 220 && wordCount <= 950 ? 1 : wordCount < 220 ? Math.max(wordCount / 220, 0.55) : Math.max(0.55, 950 / wordCount);
-
-  const matchedKeywordOccurrences = [...resumeFreq.entries()]
-    .filter(([token]) => jdKeywordSet.has(token))
-    .reduce((sum, [, count]) => sum + count, 0);
-  const keywordDensity = resumeTokens.length ? matchedKeywordOccurrences / resumeTokens.length : 0;
-  const repeatedKeywordCount = [...resumeFreq.entries()].filter(([token, count]) => jdKeywordSet.has(token) && count >= 6).length;
-  const stuffingPenalty = Math.min(16, Math.max(0, (keywordDensity - 0.085) * 120) + repeatedKeywordCount * 1.5);
-
-  const score = Math.round(
-    Math.max(
-      0,
-      Math.min(
-        100,
-        keywordCoverageScore * 34 +
-          phraseScore * 16 +
-          sectionCoverage * 15 +
-          metricsScore * 14 +
-          actionVerbScore * 11 +
-          lengthScore * 10 -
-          stuffingPenalty
-      )
-    )
-  );
-
-  const strengths: string[] = [];
-  const improvements: string[] = [];
-
-  if (keywordCoverageScore >= 0.62) strengths.push("Strong keyword alignment with the job description.");
-  if (phraseScore >= 0.42) strengths.push("Good contextual matching of role-specific phrases.");
-  if (sectionCoverage >= 0.75) strengths.push("Resume includes core ATS-friendly sections.");
-  if (metricsScore >= 0.5) strengths.push("Good use of numbers and measurable impact.");
-  if (actionVerbScore >= 0.5) strengths.push("Bullets use clear action-oriented language.");
-
-  if (missingKeywords.length > 0) {
-    improvements.push(`Add missing role keywords: ${missingKeywords.slice(0, 8).join(", ")}.`);
-  }
-  if (stuffingPenalty >= 4) {
-    improvements.push("Avoid keyword stuffing; use fewer repeated terms and add natural context.");
-  }
-  if (sectionCoverage < 0.75) {
-    improvements.push("Add standard headings like Summary, Experience, Education, and Skills.");
-  }
-  if (metricsScore < 0.4) {
-    improvements.push("Quantify achievements with percentages, counts, or revenue impact.");
-  }
-  if (actionVerbScore < 0.5) {
-    improvements.push("Start bullets with stronger action verbs and tighter outcomes.");
-  }
-
-  if (strengths.length === 0) {
-    strengths.push("Resume contains baseline content to iterate on.");
-  }
-  if (improvements.length === 0) {
-    improvements.push("Tailor wording to each job post before applying.");
-  }
-
-  return {
-    score,
-    matchedKeywords,
-    missingKeywords,
-    strengths,
-    improvements
-  };
-}
+export type ResumeTranslationResult = ResumeTranslationInput["resume"];
 
 function extractGeminiText(responseJson: unknown): string {
   const candidates = (responseJson as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }).candidates;
@@ -504,103 +235,6 @@ function extractProviderErrorMessage(bodyText: string): string {
   }
 }
 
-function parseSections(resumeText: string): Record<string, string> {
-  const markers = new Set([
-    "Summary",
-    "Experience",
-    "Skills",
-    "Education",
-    "Projects",
-    "Certifications",
-    "Languages",
-    "Achievements",
-    "Volunteer"
-  ]);
-  const sections: Record<string, string[]> = {};
-  let active: string | null = null;
-
-  for (const rawLine of resumeText.split("\n")) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (markers.has(line)) {
-      active = line.toLowerCase();
-      sections[active] = sections[active] ?? [];
-      continue;
-    }
-    if (active) {
-      sections[active].push(line);
-    }
-  }
-
-  return Object.fromEntries(Object.entries(sections).map(([key, value]) => [key, value.join("\n")]));
-}
-
-function ensureUniquePhrase(text: string, phrase: string): string {
-  if (!text || !text.trim()) return phrase;
-  const normalizedText = text.toLowerCase();
-  const normalizedPhrase = phrase.toLowerCase().replace(/^[,\s.]+/, "").replace(/[,\s.]+$/, "");
-  if (normalizedText.includes(normalizedPhrase)) {
-    return text.trim();
-  }
-  const clean = text.trim().replace(/\.$/, "");
-  return `${clean} ${phrase.trim()}`.replace(/\s+/g, " ");
-}
-
-function fallbackImproveResult(
-  resumeText: string,
-  jobTitle?: string,
-  focus: "summary" | "bullets" | "full" = "full"
-): ResumeImproveResult {
-  const sections = parseSections(resumeText);
-  const baseSummary = sections.summary?.split("\n").filter(Boolean).slice(0, 2).join(" ") ?? "";
-  const experienceLines = (sections.experience ?? "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  const bullets = experienceLines
-    .filter((line) => line.startsWith("-") || line.startsWith("*") || line.startsWith("•"))
-    .slice(0, 4)
-    .map((line) => line.replace(/^[-*•]\s*/, ""));
-
-  const defaultSummarySuffix = "Delivered measurable impact through ownership, prioritization, and data-informed decisions.";
-  const improvedSummary =
-    focus === "bullets"
-      ? baseSummary ||
-        (jobTitle && jobTitle.trim().length
-          ? `${jobTitle.trim()} professional focused on measurable business outcomes and cross-functional execution.`
-          : "Results-driven professional focused on measurable outcomes and cross-functional execution.")
-      : baseSummary
-        ? ensureUniquePhrase(baseSummary, defaultSummarySuffix)
-        : jobTitle && jobTitle.trim().length
-          ? `${jobTitle.trim()} professional focused on measurable business outcomes, cross-functional execution, and continuous optimization.`
-          : "Results-driven professional focused on measurable outcomes, cross-functional execution, and continuous optimization.";
-
-  const defaultBulletSuffix = "with measurable business impact.";
-  const improvedBullets =
-    focus === "summary"
-      ? bullets.length
-        ? bullets
-        : ["Led key initiatives to improve delivery speed and quality.", "Collaborated across teams to ship customer-focused outcomes."]
-      : bullets.length > 0
-        ? bullets.map((bullet) => ensureUniquePhrase(bullet, defaultBulletSuffix))
-        : [
-            "Led key initiatives to improve delivery speed and quality with measurable business impact.",
-            "Collaborated across teams to ship customer-focused outcomes with measurable business impact."
-          ];
-
-  return {
-    improvedSummary,
-    improvedBullets,
-    keywordSuggestions: extractKeywords(resumeText, 8),
-    atsTips: [
-      "Keep section headings standard: Summary, Experience, Education, Skills.",
-      "Mirror key terms from the target job description naturally in bullets.",
-      "Add numbers to show scale, ownership, and outcomes."
-    ]
-  };
-}
-
 export async function improveResumeWithGemini(input: {
   resumeText: string;
   jobDescription?: string;
@@ -608,15 +242,19 @@ export async function improveResumeWithGemini(input: {
   focus?: "summary" | "bullets" | "full";
 }): Promise<ResumeImproveResult> {
   if (!env.GEMINI_API_KEY && !env.OPENAI_API_KEY) {
-    return fallbackImproveResult(input.resumeText, input.jobTitle, input.focus ?? "full");
+    return buildFallbackResumeImprovements(input.resumeText, input.jobDescription);
   }
 
   const prompt = [
     "You are an expert ATS resume coach.",
     "Return strict JSON only with keys: improvedSummary, improvedBullets, keywordSuggestions, atsTips.",
     "Constraints:",
-    "- improvedSummary: 2-3 lines, professional and concise.",
-    "- improvedBullets: array of 3-5 bullets, each under 24 words, impact-focused.",
+    "- Correct grammar, spelling, articles and verb agreement before other wording improvements. Preserve proper names, technical terms and every metric.",
+    "- improvedSummary: rewrite only the existing summary, preserving factual details, skills, and metrics. Leave empty if no summary exists.",
+    "- improvedBullets: rewrite ONLY the FIRST experience entry. Return exactly one bullet per existing bullet, in the same order. Preserve ALL accomplishments, tools, responsibilities, numbers, units, and outcomes. No length limit that drops facts.",
+    "- Never invent experience, metrics, employers, qualifications, tools, or skills. A target job keyword is not evidence of the candidate's skills.",
+    "- Do not copy achievements between employers or add generic filler about measurable impact.",
+    "- If a statement cannot be improved faithfully, return its original wording. No new bullets when experience is empty.",
     "- keywordSuggestions: array of 6-10 role-relevant keywords.",
     "- atsTips: array of 3-6 practical ATS improvements.",
     `Focus area: ${input.focus ?? "full"}.`,
@@ -632,7 +270,7 @@ export async function improveResumeWithGemini(input: {
     const providerMessage = extractProviderErrorMessage(bodyText);
 
     if (response.status === 429 || response.status === 401 || response.status === 403) {
-      return fallbackImproveResult(input.resumeText, input.jobTitle, input.focus ?? "full");
+      return buildFallbackResumeImprovements(input.resumeText, input.jobDescription);
     }
 
     throw new Error(
@@ -646,26 +284,26 @@ export async function improveResumeWithGemini(input: {
   const outputText = extractGeminiText(responseJson);
 
   if (!outputText) {
-    return fallbackImproveResult(input.resumeText, input.jobTitle, input.focus ?? "full");
+    return buildFallbackResumeImprovements(input.resumeText, input.jobDescription);
   }
 
   try {
     const parsed = safeJsonParse(outputText) as Partial<ResumeImproveResult>;
-    const fallback = fallbackImproveResult(input.resumeText, input.jobTitle, input.focus ?? "full");
-    const improvedBullets = Array.isArray(parsed.improvedBullets) ? parsed.improvedBullets.slice(0, 5).map((value) => String(value)) : [];
+    const fallback = buildFallbackResumeImprovements(input.resumeText, input.jobDescription);
+    const improvedBullets = Array.isArray(parsed.improvedBullets) ? parsed.improvedBullets.filter((value): value is string => typeof value === "string").map((value) => value.trim()).filter(Boolean) : [];
     const keywordSuggestions = Array.isArray(parsed.keywordSuggestions)
       ? parsed.keywordSuggestions.slice(0, 10).map((value) => String(value))
       : [];
     const atsTips = Array.isArray(parsed.atsTips) ? parsed.atsTips.slice(0, 6).map((value) => String(value)) : [];
 
-    return {
-      improvedSummary: parsed.improvedSummary?.trim() || fallback.improvedSummary,
+    return sanitizeResumeImprovements(input.resumeText, {
+      improvedSummary: typeof parsed.improvedSummary === "string" ? parsed.improvedSummary.trim() : fallback.improvedSummary,
       improvedBullets: improvedBullets.length ? improvedBullets : fallback.improvedBullets,
       keywordSuggestions: keywordSuggestions.length ? keywordSuggestions : fallback.keywordSuggestions,
       atsTips: atsTips.length ? atsTips : fallback.atsTips
-    };
+    }, input.jobDescription);
   } catch {
-    return fallbackImproveResult(input.resumeText, input.jobTitle, input.focus ?? "full");
+    return buildFallbackResumeImprovements(input.resumeText, input.jobDescription);
   }
 }
 

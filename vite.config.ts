@@ -117,6 +117,11 @@ export default defineConfig(({mode}) => {
   const env = loadEnv(mode, '.', '');
 
   return {
+    // Harper resolves its WASM relative to its module. Pre-bundling moves that
+    // module and breaks the asset URL during local ATS checks.
+    optimizeDeps: {
+      exclude: ['harper.js', 'harper.js/binary'],
+    },
     plugins: [
       react(),
       tailwindcss(),

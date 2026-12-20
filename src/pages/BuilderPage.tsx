@@ -3,6 +3,7 @@ import React, { useState, useEffect, useRef, useMemo, type ChangeEvent } from 'r
 import { Download, Layout, Sparkles, User, FileText, CheckCircle, Save, HelpCircle, Briefcase, ChevronRight, PenTool, Type, Move, Plus, X, ArrowUp, ArrowDown, GripVertical, Check, MessageSquare, AlertCircle, Copy, Code, ArrowLeft, LoaderCircle, ClipboardCheck, List, ListOrdered, Lock, AlignLeft } from 'lucide-react';
 import QRCode from 'qrcode';
 import { Section } from '../components/Section';
+import { AtsChecksDialog } from '../components/AtsChecksDialog';
 import { PrimaryButton, SecondaryButton } from '../components/Buttons';
 import { TemplatePreviewScaler } from '../components/TemplatePreviewScaler';
 import { TemplateVisualPreview } from '../components/TemplateVisualPreview';
@@ -3225,20 +3226,7 @@ export const ResumeBuilderPage = ({
                   </ul>
                 )}
                 {displayedAtsResult?.checks && (
-                  <details className="mt-4 rounded-lg border border-zinc-200 p-3">
-                    <summary className="cursor-pointer text-xs font-semibold text-zinc-700">View detailed resume checks ({displayedAtsResult.checks.length})</summary>
-                    <div className="mt-3 space-y-3">
-                      {displayedAtsResult.checks.map((check) => (
-                        <div key={check.id} className="border-t border-zinc-100 pt-2">
-                          <p className="text-xs font-semibold text-zinc-700">{check.label}: {check.score}/100</p>
-                          <p className="mt-1 text-xs text-zinc-500">{check.detail}</p>
-                          {check.affectedLines?.map((line, index) => (
-                            <p key={index} className="mt-1 rounded bg-zinc-50 px-2 py-1 text-xs text-zinc-600">{line}</p>
-                          ))}
-                        </div>
-                      ))}
-                    </div>
-                  </details>
+                  <AtsChecksDialog checks={displayedAtsResult.checks} />
                 )}
                 {displayedAtsResult && (
                   <div className="mt-4 flex flex-wrap gap-2">

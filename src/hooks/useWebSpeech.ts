@@ -25,6 +25,8 @@ export function useWebSpeech() {
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const resumeIntervalRef = useRef<any>(null); // Chrome long-text keep-alive
   const isFirstSpeakRef = useRef<boolean>(true);
+  const speechGenerationRef = useRef(0);
+  const speechTimeoutsRef = useRef(new Set<ReturnType<typeof setTimeout>>());
 
   // Pre-load / warm up SpeechSynthesis voices list early
   useEffect(() => {
@@ -69,6 +71,7 @@ export function useWebSpeech() {
     };
 
     recognition.onresult = (event: any) => {
+      if (!shouldListenRef.current) return;
       let currentRunTranscript = '';
       // Loop from 0 to capture everything in the current run (avoid index overwrite bug)
       for (let i = 0; i < event.results.length; i++) {
@@ -130,14 +133,16 @@ export function useWebSpeech() {
     };
   }, []);
 
-  const startListening = useCallback(() => {
+  const startListening = useCallback((preserveTranscript = false) => {
     if (!recognitionRef.current) return;
-    if (isRecognitionRunningRef.current) return; // already running, do nothing
     shouldListenRef.current = true;
+    if (isRecognitionRunningRef.current) return; // already running, do nothing
     // Reset all transcript state for a fresh listening session
-    accumulatedTranscriptRef.current = '';
-    transcriptRef.current = '';
-    setTranscript('');
+    if (!preserveTranscript) {
+      accumulatedTranscriptRef.current = '';
+      transcriptRef.current = '';
+      setTranscript('');
+    }
     try {
       isRecognitionRunningRef.current = true; // eager track
       recognitionRef.current.start();
@@ -161,6 +166,17 @@ export function useWebSpeech() {
   }, []);
 
   const speak = useCallback((text: string, onEnd?: () => void) => {
+    const generation = ++speechGenerationRef.current;
+    for (const timeout of speechTimeoutsRef.current) clearTimeout(timeout);
+    speechTimeoutsRef.current.clear();
+    const schedule = (callback: () => void, delay: number) => {
+      const timeout = setTimeout(() => {
+        speechTimeoutsRef.current.delete(timeout);
+        if (speechGenerationRef.current === generation) callback();
+      }, delay);
+      speechTimeoutsRef.current.add(timeout);
+      return timeout;
+    };
     if (!('speechSynthesis' in window)) {
       onEnd?.();
       return;
@@ -178,6 +194,7 @@ export function useWebSpeech() {
     let startTimeout: any = null;
 
     const performSpeak = (textToSpeak: string, isRetryAttempt: boolean) => {
+      if (speechGenerationRef.current !== generation) return;
       const utterance = new SpeechSynthesisUtterance(textToSpeak);
       utteranceRef.current = utterance;
       let hasStarted = false;
@@ -219,6 +236,7 @@ export function useWebSpeech() {
       utterance.volume = 1.0;
 
       utterance.onstart = () => {
+        if (speechGenerationRef.current !== generation) return;
         hasStarted = true;
         if (startTimeout) {
           clearTimeout(startTimeout);
@@ -240,12 +258,14 @@ export function useWebSpeech() {
       };
 
       utterance.onend = () => {
+        if (speechGenerationRef.current !== generation) return;
         cleanup();
         setIsSpeaking(false);
         onEnd?.();
       };
 
       utterance.onerror = (e) => {
+        if (speechGenerationRef.current !== generation) return;
         // 'interrupted' fires when cancel() is called — don't treat as fatal
         if (e.error === 'interrupted' || e.error === 'canceled') {
           cleanup();
@@ -264,19 +284,19 @@ export function useWebSpeech() {
       // Fallback: if onstart hasn't fired in 3s, the utterance was likely swallowed.
       // Cancel & retry once.
       if (!isRetryAttempt) {
-        startTimeout = setTimeout(() => {
+        startTimeout = schedule(() => {
           if (!hasStarted) {
             console.warn('TTS: utterance appears stuck, retrying...');
             cleanup();
             window.speechSynthesis.cancel();
-            setTimeout(() => {
+            schedule(() => {
               performSpeak(textToSpeak, true);
             }, 300);
           }
         }, 3000);
       } else {
         // Retry attempt watchdog: if still not started in 3.5s, trigger fallback so they aren't stuck
-        startTimeout = setTimeout(() => {
+        startTimeout = schedule(() => {
           if (!hasStarted) {
             console.warn('TTS: retry failed, falling back to text-only mode.');
             cleanup();
@@ -296,7 +316,7 @@ export function useWebSpeech() {
 
     if (isSpeakingAlready || isFirst) {
       window.speechSynthesis.cancel();
-      setTimeout(() => {
+      schedule(() => {
         performSpeak(text, false);
       }, 200);
     } else {
@@ -305,15 +325,24 @@ export function useWebSpeech() {
   }, []);
 
   const stopSpeaking = useCallback(() => {
+    speechGenerationRef.current++;
+    for (const timeout of speechTimeoutsRef.current) clearTimeout(timeout);
+    speechTimeoutsRef.current.clear();
     if (resumeIntervalRef.current) {
       clearInterval(resumeIntervalRef.current);
       resumeIntervalRef.current = null;
     }
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
+      if (utteranceRef.current && window._activeUtterances) {
+        window._activeUtterances = window._activeUtterances.filter(utterance => utterance !== utteranceRef.current);
+      }
+      utteranceRef.current = null;
       setIsSpeaking(false);
     }
   }, []);
+
+  useEffect(() => () => stopSpeaking(), [stopSpeaking]);
 
   return {
     isSupported,

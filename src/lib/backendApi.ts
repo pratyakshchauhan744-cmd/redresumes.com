@@ -10,6 +10,9 @@ export type { EnterpriseAuditLog, EnterpriseAuditLogsResponse };
 const configuredApiBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
 const isBrowser = typeof window !== "undefined";
 const API_BASE_URL = resolveApiBaseUrl(configuredApiBaseUrl, isBrowser ? window.location.hostname : undefined);
+// Production auth uses the site's /api/auth proxy so refresh cookies remain
+// first-party even when the API is hosted on a different domain.
+const authBaseUrl = (baseUrl: string) => import.meta.env.PROD && import.meta.env.VITE_AUTH_PROXY === 'true' ? '' : baseUrl;
 
 export function resolveApiBaseUrl(configuredUrl: string | undefined, hostname: string | undefined): string {
   const value = configuredUrl?.trim();
@@ -129,6 +132,7 @@ function endExpiredSession() {
 }
 
 async function refreshAccessToken(baseUrl: string, rejectedToken?: string | null): Promise<string> {
+  baseUrl = authBaseUrl(baseUrl);
   const replacement = replacementFor(rejectedToken);
   if (replacement && replacement !== rejectedToken) return replacement;
   const existing = refreshFlights.get(baseUrl);
@@ -178,7 +182,8 @@ function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
 async function authenticatedResponse(path: string, options: RequestOptions = {}): Promise<Response> {
   const headers: Record<string, string> = {};
   if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
-  const baseUrl = options.baseUrl ?? API_BASE_URL;
+  const configuredBase = options.baseUrl ?? API_BASE_URL;
+  const baseUrl = path.startsWith('/api/auth/') ? authBaseUrl(configuredBase) : configuredBase;
 
   if (options.body instanceof FormData) {
     // Let browser set the boundary and content-type automatically

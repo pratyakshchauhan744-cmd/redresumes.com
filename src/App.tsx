@@ -6,6 +6,7 @@ import { Seo } from './components/Seo';
 import { clearStoredAuthTokens, readStoredUser, USER_STORAGE_KEY } from './lib/auth';
 import { backendApi, sanitizeRedirectUrl, type AuthUser } from './lib/backendApi';
 import { getInvitationToken } from './utils/invitationActivation';
+import { usePersistentSession } from './hooks/usePersistentSession';
 
 import { templates } from './data/templates';
 import type { TemplateItem } from './types';
@@ -275,6 +276,7 @@ const AppShell = ({
 
 export const App = () => {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => readStoredUser());
+  usePersistentSession(setCurrentUser);
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateItem>(() => {
     if (typeof window === 'undefined') return templates[0];
     const storedTemplateId = window.localStorage.getItem('redresumes_selected_template_id');

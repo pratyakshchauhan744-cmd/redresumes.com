@@ -1,5 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { parseGoogleJwt, sanitizeRedirectUrl } from './auth';
+import { accessTokenNeedsRefresh, parseGoogleJwt, sanitizeRedirectUrl } from './auth';
+
+describe('persistent session renewal timing', () => {
+  const now = 1_800_000_000_000;
+  const token = (exp: number) => `header.${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.signature`;
+  it('renews expired and soon-to-expire access tokens', () => {
+    expect(accessTokenNeedsRefresh(token(now / 1000 - 1), now)).toBe(true);
+    expect(accessTokenNeedsRefresh(token(now / 1000 + 60), now)).toBe(true);
+    expect(accessTokenNeedsRefresh(token(now / 1000 + 120), now)).toBe(false);
+  });
+  it('leaves local sessions and tokens without expiry alone', () => {
+    expect(accessTokenNeedsRefresh('local-demo-token', now)).toBe(false);
+    expect(accessTokenNeedsRefresh('invalid', now)).toBe(false);
+  });
+});
 
 describe('parseGoogleJwt', () => {
   it('correctly decodes a valid Google JWT ID token', () => {

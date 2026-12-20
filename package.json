@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@google/genai": "^1.29.0",
+    "@mediapipe/tasks-vision": "0.10.32",
     "@prisma/client": "^6.6.0",
     "@sparticuz/chromium": "^149.0.0",
     "@tailwindcss/vite": "^4.1.14",

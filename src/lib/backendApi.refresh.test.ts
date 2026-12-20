@@ -33,6 +33,39 @@ beforeEach(async () => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('Enterprise session renewal', () => {
+  it('uses the token renewed by another tab instead of its stale session copy', async () => {
+    window.localStorage.setItem(auth.ACCESS_TOKEN_STORAGE_KEY, 'other-tab-renewed-access');
+    expect(window.sessionStorage.getItem(auth.ACCESS_TOKEN_STORAGE_KEY)).toBe('expired-access');
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response(200, {}));
+    await api.enterprise.getStats();
+    expect((fetchMock.mock.calls[0][1]?.headers as Record<string, string>).Authorization).toBe('Bearer other-tab-renewed-access');
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('migrates legacy tab-only sessions to persistent storage', () => {
+    window.localStorage.removeItem(auth.ACCESS_TOKEN_STORAGE_KEY);
+    expect(auth.getStoredAccessToken()).toBe('expired-access');
+    expect(window.localStorage.getItem(auth.ACCESS_TOKEN_STORAGE_KEY)).toBe('expired-access');
+  });
+
+  it('uses the first-party auth endpoint in production while other API calls keep their origin', async () => {
+    vi.stubEnv('PROD', true);
+    vi.stubEnv('VITE_AUTH_PROXY', 'true');
+    vi.stubEnv('VITE_API_BASE_URL', 'https://api.example.com');
+    vi.resetModules();
+    const productionApi = (await import('./backendApi')).backendApi;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url =>
+      String(url).endsWith('/auth/refresh') ? response(200, { accessToken: 'production-access' }) : response(200, {}));
+    try {
+      await productionApi.refresh();
+      await productionApi.enterprise.getStats();
+      expect(fetchMock.mock.calls[0][0]).toBe('/api/auth/refresh');
+      expect(fetchMock.mock.calls[1][0]).toBe('https://api.example.com/api/enterprise/stats');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('retries expired access and replaces stale dashboard token arguments on later requests', async () => {
     let refreshes = 0;
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {

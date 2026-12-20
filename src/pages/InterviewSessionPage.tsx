@@ -6,6 +6,7 @@ import { backendApi } from '../lib/backendApi';
 import { getStoredAccessToken } from '../lib/auth';
 import { Seo } from '../components/Seo';
 import { interviewReportPath } from '../lib/routes';
+import { useInterviewPresence } from '../hooks/useInterviewPresence';
 
 type Message = {
   id: string;
@@ -51,6 +52,8 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
   const [timerString, setTimerString] = useState('15:00');
   const [sessionDurationSecs, setSessionDurationSecs] = useState(900); // 15 mins default
   const [totalQuestions, setTotalQuestions] = useState(5); // derived from durationMins
+  const [completionPending, setCompletionPending] = useState(false);
+  const [cameraError, setCameraError] = useState('');
 
   // Simulated video feed assets / visualizer
   // Initial values are empty strings — they are populated from the session API response.
@@ -70,6 +73,15 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
   // useEffect cleanup functions don't read a stale closure of the state value.
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+  const cameraRequestRef = useRef(0);
+  const { faceStatus, facePause, pageActive, retryFaceCheck } = useInterviewPresence(userVideoRef, localStream);
+  const isInterviewPaused = hasJoined && (facePause || !pageActive || showExitModal);
+  const isPausedRef = useRef(isInterviewPaused);
+  isPausedRef.current = isInterviewPaused;
+  const activeAiTextRef = useRef('');
+  const pendingAiTextRef = useRef('');
+  const pauseStartedRef = useRef<number | null>(null);
+  const submissionInFlightRef = useRef(false);
 
   // Whiteboard drawing states
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -125,12 +137,12 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
   // Sync avatar state with hook states — only when NOT speaking or thinking
   useEffect(() => {
     if (avatarState === 'thinking' || avatarState === 'speaking') return;
-    if (isListening && !isMicMuted) {
+    if (isListening && !isMicMuted && !isInterviewPaused) {
       setAvatarState('listening');
     } else {
       setAvatarState('idle');
     }
-  }, [isListening, isMicMuted]); // intentionally omit avatarState to avoid feedback loop
+  }, [isListening, isMicMuted, isInterviewPaused]); // intentionally omit avatarState to avoid feedback loop
 
   // AI audio waveform animation
   useEffect(() => {
@@ -149,8 +161,9 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
 
   // Countdown timer logic
   useEffect(() => {
-    if (isLoading || !hasJoined) return;
+    if (isLoading || !hasJoined || isInterviewPaused || completionPending) return;
     const interval = setInterval(() => {
+      if (isPausedRef.current) return;
       setSessionDurationSecs((prev) => {
         if (prev <= 1) {
           clearInterval(interval);
@@ -165,12 +178,15 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
       });
     }, 1000);
     return () => clearInterval(interval);
-  }, [isLoading, hasJoined]);
+  }, [isLoading, hasJoined, isInterviewPaused, completionPending]);
 
   // Unconditional camera cleanup on component unmount (route change, refresh, back button).
   // Uses the ref — not the state — so it always sees the live stream even in stale closures.
   useEffect(() => {
     return () => {
+      cameraRequestRef.current++;
+      hasJoinedRef.current = false;
+      if (autoSubmitTimeoutRef.current) clearTimeout(autoSubmitTimeoutRef.current);
       const stream = localStreamRef.current;
       if (stream) {
         stream.getTracks().forEach(track => track.stop());
@@ -221,7 +237,7 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
   const SILENCE_TIMEOUT_MS = 6000;
 
   useEffect(() => {
-    if (!isListening || isMicMuted) return;
+    if (!isListening || isMicMuted || isInterviewPaused) return;
 
     const trimmed = transcript.trim();
     if (!trimmed) return;
@@ -235,6 +251,7 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
     }
 
     autoSubmitTimeoutRef.current = setTimeout(() => {
+      if (isPausedRef.current || document.hidden || !document.hasFocus()) return;
       const ans = transcriptRef.current.trim();
       const wordCount = ans.split(/\s+/).filter(Boolean).length;
       // Guard: require at least MIN_WORDS before treating silence as "done answering"
@@ -250,7 +267,7 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
         clearTimeout(autoSubmitTimeoutRef.current);
       }
     };
-  }, [transcript, isListening, isMicMuted, stopListening]);
+  }, [transcript, isListening, isMicMuted, isInterviewPaused, stopListening]);
 
   // Whiteboard drawing canvas initialization
   useEffect(() => {
@@ -268,13 +285,21 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
   }, [showWhiteboard]);
 
   const handleAiSpeak = useCallback((text: string) => {
+    pendingAiTextRef.current = text;
+    if (isPausedRef.current) {
+      setAvatarState('idle');
+      return;
+    }
+    pendingAiTextRef.current = '';
+    activeAiTextRef.current = text;
     // Always stop listening before speaking (prevents feedback loop)
     stopListening();
     setAvatarState('speaking');
     speak(text, () => {
+      activeAiTextRef.current = '';
       // Use refs so this callback always sees the current values, not stale closure
       setAvatarState('idle');
-      if (!isMicMutedRef.current && hasJoinedRef.current && !isCompletedRef.current) {
+      if (!isPausedRef.current && !isMicMutedRef.current && hasJoinedRef.current && !isCompletedRef.current) {
         const now = Date.now();
         setSpeakingStartTime(now);
         speakingStartTimeRef.current = now;
@@ -284,6 +309,44 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
       }
     });
   }, [speak, startListening, stopListening]); // no longer depends on isMicMuted/hasJoined — uses refs
+
+  // Pause audio, answer capture, submission and the countdown together. Keep
+  // the interrupted question and partial answer so resuming loses no work.
+  useEffect(() => {
+    if (!hasJoined) return;
+    if (isInterviewPaused) {
+      pauseStartedRef.current ??= Date.now();
+      if (autoSubmitTimeoutRef.current) clearTimeout(autoSubmitTimeoutRef.current);
+      lastArmedTranscriptRef.current = '';
+      stopListening();
+      if (activeAiTextRef.current) {
+        pendingAiTextRef.current = activeAiTextRef.current;
+        activeAiTextRef.current = '';
+      }
+      stopSpeaking();
+      setAvatarState(submissionInFlightRef.current ? 'thinking' : 'idle');
+      return;
+    }
+    if (pauseStartedRef.current !== null) {
+      if (speakingStartTimeRef.current !== null) {
+        const adjusted = speakingStartTimeRef.current + Date.now() - pauseStartedRef.current;
+        speakingStartTimeRef.current = adjusted;
+        setSpeakingStartTime(adjusted);
+      }
+      pauseStartedRef.current = null;
+    }
+    if (pendingAiTextRef.current) {
+      handleAiSpeak(pendingAiTextRef.current);
+    } else if (!submissionInFlightRef.current && !isCompletedRef.current && !isMicMutedRef.current) {
+      startListening(true);
+    }
+  }, [hasJoined, isInterviewPaused, handleAiSpeak, startListening, stopListening, stopSpeaking]);
+
+  useEffect(() => {
+    if (!completionPending || isInterviewPaused) return;
+    const timeout = setTimeout(() => navigate(interviewReportPath(sessionId!)), 4000);
+    return () => clearTimeout(timeout);
+  }, [completionPending, isInterviewPaused, navigate, sessionId]);
 
   useEffect(() => {
     const fetchSession = async () => {
@@ -347,8 +410,17 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
   }, [sessionId, navigate, stopSpeaking]);
 
   const startCamera = async () => {
+    const request = ++cameraRequestRef.current;
+    setCameraError('');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      if (request !== cameraRequestRef.current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+        if (localStreamRef.current === stream) setIsCameraActive(false);
+      });
       // Store in both state (for React renders) and ref (for reliable cleanup in closures)
       localStreamRef.current = stream;
       setLocalStream(stream);
@@ -357,12 +429,15 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
         userVideoRef.current.play().catch(e => console.warn("Lobby video play failed:", e));
       }
     } catch (err) {
+      if (request !== cameraRequestRef.current) return;
       console.error("Camera access failed:", err);
+      setCameraError('Camera access is required. Allow camera permission in your browser and turn the camera on.');
       setIsCameraActive(false);
     }
   };
 
   const stopCamera = () => {
+    cameraRequestRef.current++;
     // Read from ref first — the state value can be stale inside old closures
     const stream = localStreamRef.current || localStream;
     if (stream) {
@@ -379,7 +454,7 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
   const toggleMic = () => {
     if (isMicMuted) {
       setIsMicMuted(false);
-      if (avatarState === 'idle' && hasJoined) {
+      if (avatarState === 'idle' && hasJoined && !isPausedRef.current && !isCompletedRef.current && !submissionInFlightRef.current) {
         setSpeakingStartTime(Date.now());
         startListening();
       }
@@ -476,8 +551,9 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
   };
 
-  // Join Room Handler (Lobby validation bypass)
+  // Camera and face verification are required before starting the interview.
   const handleJoinRoom = () => {
+    if (faceStatus !== 'present' || !pageActive) return;
     // Unlock Speech Synthesis engine on user gesture
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -487,16 +563,17 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
         console.warn('Speech synthesis unlock failed:', e);
       }
     }
+    pendingAiTextRef.current = pendingFirstQuestion;
+    hasJoinedRef.current = true;
     setHasJoined(true);
-    if (pendingFirstQuestion) {
-      handleAiSpeak(pendingFirstQuestion);
-    }
   };
 
   // Submission Handling — memoized so it can be safely used in effects via submitAnswerRef
   const submitAnswer = useCallback(async (answerStr: string) => {
     const qId = currentQuestionIdRef.current;
-    if (!answerStr.trim() || !qId) return;
+    if (!answerStr.trim() || !qId || isPausedRef.current || document.hidden || !document.hasFocus() || submissionInFlightRef.current || isCompletedRef.current) return;
+    submissionInFlightRef.current = true;
+    stopListening();
 
     setAvatarState('thinking');
     if (autoSubmitTimeoutRef.current) {
@@ -552,9 +629,7 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
       if (data.isComplete) {
         isCompletedRef.current = true;
         handleAiSpeak("Thank you, the interview is now complete. Generating your comprehensive analysis report.");
-        setTimeout(() => {
-          navigate(interviewReportPath(sessionId!));
-        }, 4000);
+        setCompletionPending(true);
       } else {
         setMessages(prev => [...prev, { id: `q-${data.nextQuestion!.id}`, role: 'ai', text: data.nextQuestion!.questionText }]);
         setCurrentQuestionId(data.nextQuestion!.id);
@@ -564,8 +639,10 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
       setError(err.message || 'Error submitting answer');
       setMessages(prev => prev.filter(m => !m.id.startsWith('a-temp')));
       setAvatarState('idle');
+    } finally {
+      submissionInFlightRef.current = false;
     }
-  }, [sessionId, navigate, handleAiSpeak]);
+  }, [sessionId, navigate, handleAiSpeak, stopListening]);
 
   // Keep submitAnswerRef pointing at the latest submitAnswer
   useEffect(() => {
@@ -694,7 +771,11 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
                 </button>
               </div>
             </div>
-            <p className="text-zinc-500 text-xs text-center">Turn on your camera to check lighting and position. Tap camera/mic icons to adjust settings.</p>
+            <p className="text-zinc-400 text-xs text-center">Keep your camera on and your face visible. Leaving this tab or window pauses the interview automatically.</p>
+            <div role="status" className={`text-center text-sm ${faceStatus === 'present' ? 'text-emerald-400' : 'text-amber-300'}`}>
+              {cameraError || (faceStatus === 'off' ? 'Turn on your camera to continue.' : faceStatus === 'checking' ? 'Starting face detection...' : faceStatus === 'present' ? 'Face detected. You are ready to join.' : faceStatus === 'error' ? 'Face detection could not start. Please retry.' : 'No face detected. Face the camera in good lighting.')}
+              {faceStatus === 'error' && <button type="button" onClick={retryFaceCheck} className="ml-2 underline">Retry face detection</button>}
+            </div>
           </div>
 
           {/* Right panel: join options */}
@@ -717,7 +798,8 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
 
             <button
               onClick={handleJoinRoom}
-              className="w-full bg-primary hover:bg-primary-container text-white font-bold py-4 px-6 rounded-xl shadow-lg shadow-red-500/10 hover:scale-[1.01] transition-all flex items-center justify-center gap-2"
+              disabled={faceStatus !== 'present' || !pageActive}
+              className="w-full bg-primary hover:bg-primary-container text-white font-bold py-4 px-6 rounded-xl shadow-lg shadow-red-500/10 hover:scale-[1.01] transition-all flex items-center justify-center gap-2 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Join now <ArrowRight className="w-4 h-4" />
             </button>
@@ -765,6 +847,23 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
           </div>
         </div>
       </div>
+
+      {(isInterviewPaused || faceStatus === 'missing') && !showExitModal && (
+        <div role="alert" className="z-20 flex flex-wrap items-center justify-center gap-3 border-b border-amber-500/30 bg-amber-950 px-6 py-4 text-center text-sm text-amber-100">
+          <AlertCircle className="h-5 w-5 shrink-0" />
+          <div>
+            <p className="font-bold">{isInterviewPaused ? 'Interview paused' : 'Warning: face not detected'}</p>
+            <p className="mt-1 text-xs">
+              {!pageActive ? 'Return to this interview tab and window to resume. Keep your face visible to the camera.'
+                : cameraError || (faceStatus === 'off' ? 'Turn your camera on and face it to resume automatically.'
+                : faceStatus === 'error' ? 'Face detection is unavailable. Retry the face check to continue.'
+                : faceStatus === 'checking' ? 'Checking your camera. The interview will resume once your face is detected.'
+                : 'Keep your face in front of the camera. The interview pauses after 2 seconds without a face and resumes when you return.')}
+            </p>
+          </div>
+          {faceStatus === 'error' && <button type="button" onClick={retryFaceCheck} className="rounded-lg border border-amber-300/40 px-3 py-2 text-xs font-semibold">Retry face detection</button>}
+        </div>
+      )}
 
       {/* Main Classroom/Room Area */}
       <div className="flex-1 p-6 flex flex-col lg:flex-row gap-6 items-stretch overflow-hidden min-h-[calc(100vh-160px)]">
@@ -983,7 +1082,7 @@ export const InterviewSessionPage = ({ currentUser }: { currentUser: any }) => {
             </div>
           )}
         </div>
-        {isListening && !isMicMuted && (
+        {isListening && !isMicMuted && !isInterviewPaused && (
           <div className="mt-3 pt-2.5 border-t border-zinc-800/60 flex justify-between items-center gap-2">
             <span className="text-[10px] text-zinc-500 font-medium">Auto-submits after 6s silence...</span>
             <button

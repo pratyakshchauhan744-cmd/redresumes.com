@@ -261,7 +261,7 @@ const CREDIT_PACKAGES: Record<string, { name: string; credits: number; price: nu
     setProfileLocation(storedUser.location ?? '');
     setProfileBio(storedUser.bio ?? '');
 
-    if (!accessToken || isLocalAccessToken(accessToken)) {
+    if (isLocalAccessToken(accessToken)) {
       if (storedUser?.email) {
         backendApi
           .login({ email: storedUser.email.toLowerCase().trim(), password: 'Password@123' })

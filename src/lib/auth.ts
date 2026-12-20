@@ -28,8 +28,26 @@ export const readStoredUser = (): AuthUser | null => {
 };
 
 export const getStoredAccessToken = (): string | null => {
-  return AUTH_TOKEN_STORAGE.getItem(ACCESS_TOKEN_STORAGE_KEY) ?? (typeof window !== 'undefined' ? window.localStorage.getItem(ACCESS_TOKEN_STORAGE_KEY) : null);
+  if (typeof window === 'undefined') return null;
+  // localStorage is shared across tabs; sessionStorage can retain a token that
+  // another tab has already renewed. Migrate older session-only logins once.
+  const persistent = window.localStorage.getItem(ACCESS_TOKEN_STORAGE_KEY);
+  if (persistent) return persistent;
+  const legacy = AUTH_TOKEN_STORAGE.getItem(ACCESS_TOKEN_STORAGE_KEY);
+  if (legacy) window.localStorage.setItem(ACCESS_TOKEN_STORAGE_KEY, legacy);
+  return legacy;
 };
+
+export function accessTokenNeedsRefresh(token: string, now = Date.now()): boolean {
+  if (isLocalAccessToken(token)) return false;
+  try {
+    const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const { exp } = JSON.parse(atob(part.padEnd(Math.ceil(part.length / 4) * 4, '=')));
+    return typeof exp === 'number' && exp * 1000 <= now + 60_000;
+  } catch {
+    return false;
+  }
+}
 
 export const setStoredAuthTokens = (accessToken: string) => {
   AUTH_TOKEN_STORAGE.setItem(ACCESS_TOKEN_STORAGE_KEY, accessToken);

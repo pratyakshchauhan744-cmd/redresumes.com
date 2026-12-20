@@ -217,9 +217,20 @@ test('shows overall score, keyword match, category grades and line-specific issu
   await expect(page.getByText('Job keyword match 100%', { exact: true })).toBeVisible();
   const breakdown = page.getByLabel('Resume score breakdown');
   for (const category of ['Impact', 'Brevity', 'Style', 'Structure']) await expect(breakdown.getByText(new RegExp('^' + category + ' \\d+/100$'))).toBeVisible();
-  const detail = page.locator('details').filter({ hasText: 'View detailed resume checks' });
-  await detail.locator('summary').click();
+  const trigger = page.getByRole('button', { name: /View detailed resume checks/ });
+  const heightBefore = await page.locator('body').evaluate(body => body.scrollHeight);
+  await trigger.click();
+  const detail = page.getByRole('dialog', { name: 'Detailed resume checks' });
+  await expect(detail).toBeVisible();
+  const affected = detail.locator('details').filter({ hasText: draft.experiences[0].bullets.split('\n')[0] }).first();
+  await affected.locator('summary').click();
   await expect(detail.getByText(draft.experiences[0].bullets.split('\n')[0], { exact: true }).first()).toBeVisible();
+  expect(await page.locator('body').evaluate(body => body.scrollHeight)).toBe(heightBefore);
+  const bounds = await detail.boundingBox();
+  expect(bounds!.height).toBeLessThanOrEqual(page.viewportSize()!.height * 0.85 + 1);
+  await page.keyboard.press('Escape');
+  await expect(detail).not.toBeVisible();
+  await expect(trigger).toBeFocused();
 });
 
 test('replaces an obsolete backend keyword-only score with current content analysis', async ({ page }) => {

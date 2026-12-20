@@ -1,5 +1,48 @@
 import { expect, test } from '@playwright/test';
 
+test('restores a cookie session, renews before expiry, and shares login and logout across tabs', async ({ page, context }) => {
+  const user = { id: 'persistent-student', email: 'persistent@example.com', name: 'Persistent Student', role: 'student', credits: 5 };
+  const token = (seconds: number, sequence: number) => `e30.${Buffer.from(JSON.stringify({ sub: user.id, exp: Math.floor(Date.now() / 1000) + seconds, sequence })).toString('base64url')}.signature`;
+  let refreshes = 0;
+  let passwordLogins = 0;
+  await context.route('**/api/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/refresh') {
+      refreshes++;
+      return route.fulfill({ json: { accessToken: token(900, refreshes) } });
+    }
+    if (path === '/api/auth/login') passwordLogins++;
+    if (path === '/api/auth/logout') return route.fulfill({ status: 204 });
+    if (path === '/api/users/me') return route.fulfill({ json: user });
+    if (path === '/api/interview/history') return route.fulfill({ json: [] });
+    if (path === '/api/credits/transactions') return route.fulfill({ json: { balance: 5, transactions: [] } });
+    return route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto('/login');
+  await page.evaluate(user => localStorage.setItem('redresumes_user', JSON.stringify(user)), user);
+  await page.goto('/dashboard');
+  await expect(page.getByRole('heading', { name: user.name, exact: true })).toBeVisible();
+  await expect.poll(() => refreshes).toBe(1);
+  expect(passwordLogins).toBe(0);
+  await page.reload();
+  await expect(page.getByRole('heading', { name: user.name, exact: true })).toBeVisible();
+  expect(refreshes).toBe(1);
+  await page.evaluate(nearExpiry => {
+    localStorage.setItem('redresumes_access_token', nearExpiry);
+    sessionStorage.setItem('redresumes_access_token', nearExpiry);
+    window.dispatchEvent(new Event('focus'));
+  }, token(30, 1));
+  await expect.poll(() => refreshes).toBe(2);
+  const secondTab = await context.newPage();
+  await secondTab.goto('/dashboard');
+  await expect(secondTab.getByRole('heading', { name: user.name, exact: true })).toBeVisible();
+  secondTab.once('dialog', dialog => dialog.accept());
+  await secondTab.getByRole('button', { name: 'Logout', exact: true }).click();
+  await expect(secondTab).toHaveURL(/\/login$/);
+  await expect(page).toHaveURL(/\/login/);
+  expect(await page.evaluate(() => sessionStorage.getItem('redresumes_access_token'))).toBeNull();
+});
+
 test('unauthenticated user is blocked from dashboard and sees login', async ({ page }) => {
   await page.goto('/dashboard');
 
